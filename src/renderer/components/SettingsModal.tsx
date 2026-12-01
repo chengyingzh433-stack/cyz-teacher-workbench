@@ -466,6 +466,17 @@ export function SettingsModal({
               </div>
             )}
 
+            {updateState?.lastCleanup && updateState.lastCleanup.removedCount > 0 && (
+              <div className="px-3 py-2 rounded-xl bg-[var(--ok-soft)]/50 border border-[var(--ok)]/30 text-xs flex items-center justify-between gap-2 flex-wrap">
+                <span className="inline-flex items-center gap-1.5 text-[var(--ok)] font-medium">
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  已自动清理 {updateState.lastCleanup.removedCount} 项旧版残留/安装包缓存，释放{' '}
+                  {formatBytes(updateState.lastCleanup.freedBytes)}
+                </span>
+                <Badge tone="ok">当前仅保留干净应用</Badge>
+              </div>
+            )}
+
             <details className="text-xs text-[var(--ink-muted)]">
               <summary className="cursor-pointer hover:text-[var(--ink-secondary)] select-none">
                 高级：GitHub 国内下载加速前缀（可选）
@@ -496,6 +507,10 @@ export function SettingsModal({
                 </Button>
               </div>
             </details>
+
+            <p className="text-[11px] text-[var(--ink-muted)] leading-relaxed">
+              自动清理机制：更新完成并启动新版后，会自动删除旧版程序备份、已下载的安装包（.zip / .dmg / .exe）与临时更新脚本，并刷新旧版渲染缓存；个人资料库、AI 密钥与智学网登录态完整保留。
+            </p>
           </Card>
 
           <p className="text-xs text-[var(--ink-muted)] leading-relaxed">

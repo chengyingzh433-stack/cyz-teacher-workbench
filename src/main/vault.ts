@@ -62,6 +62,7 @@ export class VaultManager {
       updateMirrorUrl: '',
       zhixuePanelCollapsed: false,
       zhixuePanelWidth: 380,
+      lastAppVersion: '',
     };
     try {
       if (!fs.existsSync(this.prefsPath)) return fallback;
@@ -84,6 +85,8 @@ export class VaultManager {
           Number.isFinite(rawPanelW) && rawPanelW >= 260 && rawPanelW <= 680
             ? Math.round(rawPanelW)
             : fallback.zhixuePanelWidth,
+        lastAppVersion:
+          typeof parsed.lastAppVersion === 'string' ? parsed.lastAppVersion.trim().slice(0, 40) : '',
       };
     } catch {
       return fallback;
@@ -119,6 +122,9 @@ export class VaultManager {
         ? { zhixuePanelCollapsed: Boolean(patch.zhixuePanelCollapsed) }
         : {}),
       ...(nextWidth !== undefined ? { zhixuePanelWidth: nextWidth } : {}),
+      ...(patch.lastAppVersion !== undefined
+        ? { lastAppVersion: String(patch.lastAppVersion || '').trim().slice(0, 40) }
+        : {}),
     };
     this.savePrefs();
     return this.getPreferences();

@@ -71,6 +71,13 @@ export interface AppPreferences {
   updateMirrorUrl?: string;
   zhixuePanelCollapsed?: boolean;
   zhixuePanelWidth?: number;
+  lastAppVersion?: string;
+}
+
+export interface UpdateCleanupSummary {
+  removedCount: number;
+  freedBytes: number;
+  cleanedAt: string;
 }
 
 export type UpdatePhase =
@@ -101,6 +108,7 @@ export interface UpdateState {
   downloadedFilePath: string | null;
   canAutoInstall: boolean;
   checkedAt: string | null;
+  lastCleanup: UpdateCleanupSummary | null;
   error: string | null;
 }
 

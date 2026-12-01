@@ -6,7 +6,7 @@ declare const __APP_VERSION__: string;
 
 const api: WorkbenchApi = {
   platform: process.platform,
-  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.1',
+  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.2',
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
 
   vault: {

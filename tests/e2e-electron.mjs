@@ -224,6 +224,8 @@ const tmpVault = path.join(tmpRoot, 'vault');
 fs.mkdirSync(tmpUserData, { recursive: true });
 fs.mkdirSync(tmpVault, { recursive: true });
 
+const pkgVersion = JSON.parse(fs.readFileSync(path.join(projectRoot, 'package.json'), 'utf8')).version;
+
 app.setPath('userData', tmpUserData);
 fs.writeFileSync(
   path.join(tmpUserData, 'preferences.json'),
@@ -232,8 +234,19 @@ fs.writeFileSync(
     vaultPath: tmpVault,
     sidebarCollapsed: false,
     recentVaults: [tmpVault],
+    lastAppVersion: '1.4.1',
   }),
 );
+// Plant obsolete/current update remnants to verify automatic post-update cleanup on launch
+fs.mkdirSync(path.join(tmpUserData, 'updates', '1.4.0'), { recursive: true });
+fs.writeFileSync(path.join(tmpUserData, 'updates', '1.4.0', 'old-mac.zip'), Buffer.alloc(64 * 1024, 1));
+fs.mkdirSync(path.join(tmpUserData, 'updates', pkgVersion), { recursive: true });
+fs.writeFileSync(
+  path.join(tmpUserData, 'updates', pkgVersion, `cyz-teacher-workbench-${pkgVersion}-win-x64-setup.exe`),
+  Buffer.alloc(128 * 1024, 2),
+);
+fs.writeFileSync(path.join(tmpUserData, 'updates', 'apply-update.sh'), '#!/bin/sh\nexit 0\n');
+fs.writeFileSync(path.join(tmpUserData, 'updates', 'aborted.zip.part'), Buffer.alloc(4096, 3));
 
 const errors = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -349,6 +362,15 @@ app.on('browser-window-created', (_ev, win) => {
   win.webContents.once('did-finish-load', async () => {
     try {
       await sleep(1000);
+
+      assert.equal(
+        fs.existsSync(path.join(tmpUserData, 'updates')),
+        false,
+        'Startup cleanup must remove obsolete/current installers, apply script, .part files, and empty updates dir',
+      );
+      const startupPrefs = JSON.parse(fs.readFileSync(path.join(tmpUserData, 'preferences.json'), 'utf8'));
+      assert.equal(startupPrefs.lastAppVersion, pkgVersion, 'Startup must persist current lastAppVersion');
+      assert.equal(startupPrefs.vaultPath, tmpVault, 'Startup cleanup must never alter vaultPath preference');
 
       // Step 1: Welcome + all 6 WebP sprites return HTTP 200 OK
       const sprites = await win.webContents.executeJavaScript(`
@@ -1443,6 +1465,11 @@ app.on('browser-window-created', (_ev, win) => {
         btn.click();
       })()`);
       await sleep(350);
+      const cleanupBannerOk = await win.webContents.executeJavaScript(`(() => {
+        const text = document.querySelector('[role="dialog"]')?.innerText || '';
+        return text.includes('已自动清理') && text.includes('当前仅保留干净应用');
+      })()`);
+      assert.equal(cleanupBannerOk, true, 'Settings modal must display post-update cleanup confirmation');
       await win.webContents.executeJavaScript(`(() => {
         const btn = Array.from(document.querySelectorAll('[role="dialog"] button')).find((b) => (b.textContent || '').includes('检查更新'));
         if (!btn) throw new Error('Check update button not found');

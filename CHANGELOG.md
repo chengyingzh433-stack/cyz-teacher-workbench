@@ -4,6 +4,20 @@
 
 ---
 
+## 1.4.2 自动更新后彻底清理旧版本残留与安装包 · 2026-12-02
+
+完善应用内自动更新的收尾与磁盘洁净度机制，确保跨版本更新完成后仅保留干净的新版应用，不留旧版程序与安装包垃圾：
+
+- **新增更新残留清理模块**（[updater-cleanup.ts](src/main/updater-cleanup.ts)、[updater.ts](src/main/updater.ts)）：
+  - 启动时及检查更新发现已是最新版本/下载新版本前，自动清理 `userData/updates/` 下的旧版本及当前已安装版本目录（含 `.zip` / `.dmg` / `.exe` 与解压暂存 `staged/`）、`apply-update.sh`、中断的 `.part` 临时文件、残缺高版本下载目录及空 `updates/` 根目录，同时清理 macOS 同目录遗留的 `.app.cyz-old` 备份。
+  - Windows 端考虑到 NSIS 安装包拉起新版应用时自身进程可能存在 1–3 秒句柄锁，遇到文件占用（`EBUSY` / `EPERM`）时自动安排延迟重试彻底删除 `.exe`。
+- **macOS 替换脚本自洁与 LaunchServices 刷新**（[updater-cleanup.ts](src/main/updater-cleanup.ts)）：
+  - 新版 `.app` 覆盖就位后调用 `lsregister -f` 刷新系统注册信息，删净 `.cyz-old` 备份与下载暂存目录并在拉起新版后自删 `apply-update.sh` 与空 `updates/` 目录。
+- **升级版本渲染缓存刷新与设置页可见反馈**（[index.ts](src/main/index.ts)、[vault.ts](src/main/vault.ts)、[SettingsModal.tsx](src/renderer/components/SettingsModal.tsx)）：
+  - 在 `preferences.json` 记录 `lastAppVersion`，检测到版本升级或执行了清理时刷新 `defaultSession` 静态渲染缓存与代码缓存（绝不触碰个人资料库、系统钥匙串 AI 密钥或智学网 `persist:zhixue` 登录态），并在「设置 → 资料库与版本更新」展示已清理项数与释放空间。
+
+---
+
 ## 1.4.1 智学网伴侣画面自适应与可收起调宽侧栏 · 2026-12-02
 
 优化「智学网伴侣」窄视口显示与侧栏操控体验，并修复月初演示数据初始化日期边界：

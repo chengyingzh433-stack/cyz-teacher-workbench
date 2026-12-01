@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { app, BrowserWindow, dialog, nativeTheme, net, protocol, safeStorage } from 'electron';
+import { app, BrowserWindow, dialog, nativeTheme, net, protocol, safeStorage, session } from 'electron';
 import { getThemeWindowMeta } from '../shared/theme-meta';
+import { compareSemver } from '../shared/updater-utils';
 import { VaultManager } from './vault';
 import { AiKeychainStore } from './keychain';
 import { MainAiProxy } from './ai-proxy';
@@ -28,6 +29,7 @@ protocol.registerSchemesAsPrivileged([
 let mainWindow: BrowserWindow | null = null;
 let vault: VaultManager | null = null;
 let zhixue: ZhixueCompanionManager | null = null;
+let updater: AppUpdater | null = null;
 
 function resolveSpritesDir(): string {
   const candidates = [
@@ -210,7 +212,13 @@ if (!gotLock) {
     });
 
     const appVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : app.getVersion();
-    const updater = new AppUpdater(
+    const prevVersion = vault.getPreferences().lastAppVersion || '';
+    const didUpgradeVersion = Boolean(prevVersion && compareSemver(appVersion, prevVersion) > 0);
+    if (prevVersion !== appVersion) {
+      vault.updatePreferences({ lastAppVersion: appVersion });
+    }
+
+    updater = new AppUpdater(
       userData,
       appVersion,
       () => vault?.getPreferences().updateMirrorUrl || '',
@@ -221,6 +229,12 @@ if (!gotLock) {
       },
       () => app.quit(),
     );
+
+    const startupCleanup = updater.cleanupAfterLaunch();
+    if (didUpgradeVersion || startupCleanup.removedCount > 0) {
+      void session.defaultSession.clearCache().catch(() => {});
+      void session.defaultSession.clearCodeCaches({}).catch(() => {});
+    }
 
     registerIpcHandlers({
       vault,
@@ -236,8 +250,9 @@ if (!gotLock) {
 
     // Silent background update check after window settles (only in packaged builds or explicit E2E update endpoint)
     if ((app.isPackaged || process.env.CYZ_UPDATE_API_URL) && process.env.CYZ_DISABLE_STARTUP_UPDATE !== '1') {
+      const currentUpdater = updater;
       setTimeout(() => {
-        void updater.checkForUpdates({ silent: true });
+        void currentUpdater.checkForUpdates({ silent: true });
       }, 4500);
     }
 
@@ -253,6 +268,7 @@ if (!gotLock) {
   });
 
   app.on('before-quit', () => {
+    updater?.dispose();
     zhixue?.destroy();
     vault?.close();
   });

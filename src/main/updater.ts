@@ -13,6 +13,11 @@ import {
   selectPlatformAsset,
   type ReleaseAssetInfo,
 } from '../shared/updater-utils';
+import {
+  buildMacApplyUpdateScript,
+  cleanupUpdateArtifacts,
+  type UpdateCleanupResult,
+} from './updater-cleanup';
 
 interface GitHubReleasePayload {
   tag_name?: string;
@@ -68,6 +73,7 @@ export class AppUpdater {
   private selectedAssetUrl: string | null = null;
   private sha256AssetUrl: string | null = null;
   private activeDownload = false;
+  private cleanupTimers: NodeJS.Timeout[] = [];
 
   constructor(
     private userDataDir: string,
@@ -93,8 +99,60 @@ export class AppUpdater {
       downloadedFilePath: null,
       canAutoInstall: this.computeCanAutoInstall(),
       checkedAt: null,
+      lastCleanup: null,
       error: null,
     };
+  }
+
+  dispose() {
+    for (const timer of this.cleanupTimers) {
+      clearTimeout(timer);
+    }
+    this.cleanupTimers = [];
+  }
+
+  private mergeCleanupSummary(res: UpdateCleanupResult) {
+    if (res.removedCount <= 0) return;
+    const prev = this.state.lastCleanup;
+    this.setState({
+      lastCleanup: {
+        removedCount: (prev?.removedCount || 0) + res.removedCount,
+        freedBytes: (prev?.freedBytes || 0) + res.freedBytes,
+        cleanedAt: res.cleanedAt,
+      },
+    });
+  }
+
+  cleanupAfterLaunch(): UpdateCleanupResult {
+    const res = cleanupUpdateArtifacts({
+      userDataDir: this.userDataDir,
+      currentVersion: this.currentVersion,
+      targetMacAppPath: this.resolveTargetMacAppPath(),
+    });
+    this.mergeCleanupSummary(res);
+
+    // On Windows, NSIS Setup.exe may still be exiting for ~1-3s right after launching the updated app.
+    if (res.pendingLockedCount > 0) {
+      this.dispose();
+      for (const delay of [2500, 7000]) {
+        const timer = setTimeout(() => {
+          if (this.activeDownload) return;
+          const retryRes = cleanupUpdateArtifacts({
+            userDataDir: this.userDataDir,
+            currentVersion: this.currentVersion,
+            targetMacAppPath: this.resolveTargetMacAppPath(),
+          });
+          this.mergeCleanupSummary(retryRes);
+          if (retryRes.pendingLockedCount === 0) {
+            this.dispose();
+          }
+        }, delay);
+        timer.unref?.();
+        this.cleanupTimers.push(timer);
+      }
+    }
+
+    return res;
   }
 
   getState(): UpdateState {
@@ -157,6 +215,12 @@ export class AppUpdater {
       }
 
       if (resp.status === 404) {
+        const cleaned = cleanupUpdateArtifacts({
+          userDataDir: this.userDataDir,
+          currentVersion: this.currentVersion,
+          targetMacAppPath: this.resolveTargetMacAppPath(),
+        });
+        this.mergeCleanupSummary(cleaned);
         this.setState({
           phase: 'up-to-date',
           latestVersion: this.currentVersion,
@@ -193,6 +257,12 @@ export class AppUpdater {
       const releaseUrl = data.html_url || GITHUB_RELEASES_PAGE;
 
       if (!isNewer) {
+        const cleaned = cleanupUpdateArtifacts({
+          userDataDir: this.userDataDir,
+          currentVersion: this.currentVersion,
+          targetMacAppPath: this.resolveTargetMacAppPath(),
+        });
+        this.mergeCleanupSummary(cleaned);
         this.setState({
           phase: 'up-to-date',
           latestVersion,
@@ -261,6 +331,14 @@ export class AppUpdater {
     }
 
     this.activeDownload = true;
+    const preCleanup = cleanupUpdateArtifacts({
+      userDataDir: this.userDataDir,
+      currentVersion: this.currentVersion,
+      targetMacAppPath: this.resolveTargetMacAppPath(),
+      keepVersion: this.state.latestVersion,
+    });
+    this.mergeCleanupSummary(preCleanup);
+
     const versionDir = path.join(this.userDataDir, 'updates', this.state.latestVersion);
     fs.mkdirSync(versionDir, { recursive: true });
     const safeAssetName = path.basename(this.state.assetName);
@@ -372,6 +450,15 @@ export class AppUpdater {
     } catch (err) {
       try {
         if (fs.existsSync(partPath)) fs.unlinkSync(partPath);
+        fs.rmSync(path.join(versionDir, 'staged'), { recursive: true, force: true });
+        fs.rmSync(path.join(versionDir, 'mnt'), { recursive: true, force: true });
+        if (fs.existsSync(versionDir) && fs.readdirSync(versionDir).length === 0) {
+          fs.rmSync(versionDir, { recursive: true, force: true });
+        }
+        const updatesRoot = path.join(this.userDataDir, 'updates');
+        if (fs.existsSync(updatesRoot) && fs.readdirSync(updatesRoot).length === 0) {
+          fs.rmSync(updatesRoot, { recursive: true, force: true });
+        }
       } catch {
         // ignore
       }
@@ -443,42 +530,15 @@ export class AppUpdater {
       const targetApp = this.resolveTargetMacAppPath();
       if (targetApp && fs.existsSync(this.state.stagedAppPath)) {
         const updatesRoot = path.join(this.userDataDir, 'updates');
+        fs.mkdirSync(updatesRoot, { recursive: true });
         const scriptPath = path.join(updatesRoot, 'apply-update.sh');
         const versionDir = path.dirname(path.dirname(this.state.stagedAppPath));
-        const scriptBody = [
-          '#!/bin/sh',
-          'PID="$1"',
-          'STAGED="$2"',
-          'TARGET="$3"',
-          'CLEANUP_DIR="$4"',
-          'BACKUP="${TARGET}.cyz-old"',
-          'i=0',
-          'while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 80 ]; do',
-          '  sleep 0.25',
-          '  i=$((i + 1))',
-          'done',
-          'rm -rf "$BACKUP"',
-          'if mv "$TARGET" "$BACKUP"; then',
-          '  if mv "$STAGED" "$TARGET"; then',
-          '    xattr -cr "$TARGET" 2>/dev/null || true',
-          '    rm -rf "$BACKUP"',
-          '    open -a "$TARGET"',
-          '    rm -rf "$CLEANUP_DIR" 2>/dev/null || true',
-          '    exit 0',
-          '  else',
-          '    mv "$BACKUP" "$TARGET" 2>/dev/null || true',
-          '    open -a "$TARGET"',
-          '    exit 1',
-          '  fi',
-          'fi',
-          'exit 1',
-          '',
-        ].join('\n');
+        const scriptBody = buildMacApplyUpdateScript();
         fs.writeFileSync(scriptPath, scriptBody, { mode: 0o755 });
         this.setState({ phase: 'installing' });
         const child = spawn(
           '/bin/sh',
-          [scriptPath, String(process.pid), this.state.stagedAppPath, targetApp, versionDir],
+          [scriptPath, String(process.pid), this.state.stagedAppPath, targetApp, versionDir, updatesRoot],
           { detached: true, stdio: 'ignore' },
         );
         child.unref();
