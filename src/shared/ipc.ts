@@ -437,6 +437,9 @@ export interface WorkbenchApi {
     goBack: () => Promise<ZhixueState>;
     goForward: () => Promise<ZhixueState>;
     reload: () => Promise<ZhixueState>;
+    setZoom: (factor: number) => Promise<ZhixueState>;
+    setAutoFitWidth: (enabled: boolean) => Promise<ZhixueState>;
+    fitWidthNow: () => Promise<ZhixueState>;
     captureRegion: (rect?: ZhixueRoiRect) => Promise<{
       dataUrl: string;
       width: number;

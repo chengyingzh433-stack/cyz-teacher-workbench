@@ -336,6 +336,9 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('zhixue:goBack', wrap(() => zhixue.goBack()));
   ipcMain.handle('zhixue:goForward', wrap(() => zhixue.goForward()));
   ipcMain.handle('zhixue:reload', wrap(() => zhixue.reload()));
+  ipcMain.handle('zhixue:setZoom', wrap((factor) => zhixue.setZoom(factor)));
+  ipcMain.handle('zhixue:setAutoFitWidth', wrap((enabled) => zhixue.setAutoFitWidth(enabled)));
+  ipcMain.handle('zhixue:fitWidthNow', wrap(() => zhixue.fitWidthNow()));
   ipcMain.handle('zhixue:captureRegion', wrap((rect) => zhixue.captureRegion(rect)));
   ipcMain.handle('zhixue:getSiteProfile', wrap((url) => zhixue.getSiteProfile(url)));
   ipcMain.handle('zhixue:saveSiteProfile', wrap((patch) => zhixue.saveSiteProfile(patch)));

@@ -11,6 +11,9 @@ import {
   Eye,
   EyeOff,
   Globe,
+  Maximize2,
+  PanelRightClose,
+  PanelRightOpen,
   Pause,
   Play,
   RefreshCw,
@@ -20,6 +23,8 @@ import {
   Sparkles,
   Target,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import type {
   ExamSummary,
@@ -74,6 +79,11 @@ function playGentleAlert() {
   }
 }
 
+const DEFAULT_PANEL_WIDTH = 380;
+const MIN_PANEL_WIDTH = 280;
+const MAX_PANEL_WIDTH = 620;
+const MIN_WEBVIEW_WIDTH = 280;
+
 export function ZhixueCompanion({
   exams,
   overlayBlocked,
@@ -86,6 +96,7 @@ export function ZhixueCompanion({
   onOpenAiSettings: () => void;
   onNotify: (msg: string, tone?: 'ok' | 'err') => void;
 }) {
+  const splitRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const [urlInput, setUrlInput] = useState('https://www.zhixue.com/login.html');
   const [viewState, setViewState] = useState<ZhixueState>({
@@ -95,7 +106,17 @@ export function ZhixueCompanion({
     loading: false,
     canGoBack: false,
     canGoForward: false,
+    zoomFactor: 1,
+    autoFitWidth: true,
   });
+
+  // Resizable & collapsible right AI console state (persisted in preferences.json)
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
+  const [panelWidth, setPanelWidth] = useState(DEFAULT_PANEL_WIDTH);
+  const [splitWidth, setSplitWidth] = useState(1100);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const dragOriginRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const latestPanelWidthRef = useRef(DEFAULT_PANEL_WIDTH);
 
   // Site profile (ROI + custom calibrated selectors + auto submit delay)
   const [profile, setProfile] = useState<ZhixueSiteProfile>({
@@ -165,6 +186,96 @@ export function ZhixueCompanion({
     },
     [],
   );
+
+  // Hydrate persisted right-panel layout preferences & observe split container width
+  useEffect(() => {
+    window.workbenchApi.vault
+      .getPreferences()
+      .then((prefs) => {
+        if (prefs.zhixuePanelCollapsed !== undefined) {
+          setPanelCollapsed(Boolean(prefs.zhixuePanelCollapsed));
+        }
+        if (prefs.zhixuePanelWidth && prefs.zhixuePanelWidth >= MIN_PANEL_WIDTH) {
+          const clamped = Math.min(MAX_PANEL_WIDTH, prefs.zhixuePanelWidth);
+          setPanelWidth(clamped);
+          latestPanelWidthRef.current = clamped;
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const el = splitRef.current;
+    if (!el) return;
+    const update = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 200) setSplitWidth(w);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const maxAllowedPanelWidth = Math.max(
+    MIN_PANEL_WIDTH,
+    Math.min(MAX_PANEL_WIDTH, Math.round(splitWidth - MIN_WEBVIEW_WIDTH)),
+  );
+  const effectivePanelWidth = Math.max(
+    MIN_PANEL_WIDTH,
+    Math.min(panelWidth, maxAllowedPanelWidth),
+  );
+  latestPanelWidthRef.current = effectivePanelWidth;
+
+  function handleTogglePanelCollapsed() {
+    setPanelCollapsed((prev) => {
+      const next = !prev;
+      void window.workbenchApi.vault.updatePreferences({ zhixuePanelCollapsed: next });
+      return next;
+    });
+  }
+
+  function handleSplitterPointerDown(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragOriginRef.current = { startX: e.clientX, startWidth: effectivePanelWidth };
+    setDraggingSplit(true);
+  }
+
+  function handleSplitterPointerMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (!dragOriginRef.current) return;
+    const delta = dragOriginRef.current.startX - e.clientX;
+    const next = Math.max(
+      MIN_PANEL_WIDTH,
+      Math.min(maxAllowedPanelWidth, Math.round(dragOriginRef.current.startWidth + delta)),
+    );
+    setPanelWidth(next);
+    latestPanelWidthRef.current = next;
+  }
+
+  function finishSplitterDrag(e: React.PointerEvent<HTMLDivElement>) {
+    if (!dragOriginRef.current) return;
+    dragOriginRef.current = null;
+    setDraggingSplit(false);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    void window.workbenchApi.vault.updatePreferences({
+      zhixuePanelWidth: latestPanelWidthRef.current,
+    });
+  }
+
+  function handleSplitterDoubleClick() {
+    const resetW = Math.min(DEFAULT_PANEL_WIDTH, maxAllowedPanelWidth);
+    setPanelWidth(resetW);
+    latestPanelWidthRef.current = resetW;
+    void window.workbenchApi.vault.updatePreferences({ zhixuePanelWidth: resetW });
+  }
 
   // Listen to WebContentsView navigation & Escape emergency-stop events
   useEffect(() => {
@@ -629,6 +740,64 @@ export function ZhixueCompanion({
             </Button>
           ))}
         </div>
+
+        <div className="h-4 w-px bg-[var(--border-subtle)] shrink-0 hidden sm:block" />
+
+        {/* Webpage Zoom & Fit-to-Width Controls */}
+        <div className="flex items-center gap-1 shrink-0">
+          <div className="inline-flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-muted)]/70 p-0.5">
+            <button
+              type="button"
+              title="缩小网页画面 (-10%)"
+              aria-label="缩小网页"
+              disabled={overlayBlocked || viewState.zoomFactor <= 0.36}
+              onClick={() =>
+                void window.workbenchApi.zhixue.setZoom(
+                  Math.max(0.35, Math.round((viewState.zoomFactor - 0.1) * 100) / 100),
+                )
+              }
+              className="p-1 rounded-md text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-40 cursor-pointer"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              title="点击恢复 100% 原始缩放"
+              disabled={overlayBlocked}
+              onClick={() => void window.workbenchApi.zhixue.setZoom(1)}
+              className="px-1.5 text-[11px] font-medium tabular-nums text-[var(--ink-primary)] hover:text-[var(--accent)] cursor-pointer min-w-[40px] text-center"
+            >
+              {Math.round((viewState.zoomFactor || 1) * 100)}%
+            </button>
+            <button
+              type="button"
+              title="放大网页画面 (+10%)"
+              aria-label="放大网页"
+              disabled={overlayBlocked || viewState.zoomFactor >= 1.49}
+              onClick={() =>
+                void window.workbenchApi.zhixue.setZoom(
+                  Math.min(1.5, Math.round((viewState.zoomFactor + 0.1) * 100) / 100),
+                )
+              }
+              className="p-1 rounded-md text-[var(--ink-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] disabled:opacity-40 cursor-pointer"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <Button
+            size="xs"
+            variant={viewState.autoFitWidth ? 'soft' : 'ghost'}
+            disabled={overlayBlocked}
+            title="自动缩放网页，使宽屏登录页/阅卷页完整适应左侧视口宽度"
+            onClick={async () => {
+              const next = !viewState.autoFitWidth;
+              await window.workbenchApi.zhixue.setAutoFitWidth(next);
+              onNotify(next ? '已开启网页自适应左侧宽度' : '已切回 100% 原始网页比例');
+            }}
+          >
+            <Maximize2 className="w-3.5 h-3.5" /> 适应宽度
+          </Button>
+        </div>
       </Card>
 
       {/* Row 2: Dedicated Marking Capture & Calibration Bar */}
@@ -714,15 +883,34 @@ export function ZhixueCompanion({
           <Button size="xs" variant="ghost" onClick={onOpenAiSettings}>
             <Settings className="w-3.5 h-3.5" /> 统一 AI 模型设置
           </Button>
+          <Button
+            size="xs"
+            variant={panelCollapsed ? 'primary' : 'ghost'}
+            onClick={handleTogglePanelCollapsed}
+            title={panelCollapsed ? '展开右侧 AI 网阅控制台' : '收起右侧 AI 控制台，全宽浏览左侧网页'}
+          >
+            {panelCollapsed ? (
+              <>
+                <PanelRightOpen className="w-3.5 h-3.5" /> 展开 AI 控制台
+              </>
+            ) : (
+              <>
+                <PanelRightClose className="w-3.5 h-3.5" /> 收起侧栏
+              </>
+            )}
+          </Button>
         </div>
       </Card>
 
-      {/* Main Split: Left Native WebContentsView | Right AI Companion Panel */}
-      <div className="flex-1 min-h-0 flex gap-2.5">
+      {/* Main Split: Left Native WebContentsView | Draggable Splitter | Right AI Companion Panel */}
+      <div
+        ref={splitRef}
+        className={`flex-1 min-h-0 flex ${draggingSplit ? 'select-none cursor-col-resize' : ''}`}
+      >
         {/* Left Host Slot for Electron WebContentsView */}
         <div
           ref={hostRef}
-          className="flex-1 min-w-0 rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-muted)] flex items-center justify-center text-xs text-[var(--ink-muted)] relative overflow-hidden"
+          className="flex-1 min-w-[260px] rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-muted)] flex items-center justify-center text-xs text-[var(--ink-muted)] relative overflow-hidden"
         >
           {overlayBlocked ? (
             <span>弹窗打开中，关闭弹窗后自动恢复网阅页面</span>
@@ -731,22 +919,83 @@ export function ZhixueCompanion({
           )}
         </div>
 
-        {/* Right AI Grading Companion Panel */}
-        <Card className="w-[420px] shrink-0 flex flex-col overflow-hidden">
-          {/* Panel Header + Mode Switcher */}
-          <div className="px-3 py-2.5 border-b border-[var(--border-subtle)] flex flex-col gap-2 shrink-0">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <Sparkles className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                <h3 className="text-[13.5px] font-semibold truncate">AI 网阅控制台</h3>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                {gradedCount > 0 && <Badge tone="ok">已批 {gradedCount} 份</Badge>}
-                <Badge tone={profile.roi ? 'ok' : 'neutral'}>
-                  {profile.roi ? '已设读取区' : '整页模式'}
-                </Badge>
-              </div>
+        {panelCollapsed ? (
+          /* Compact Expand Rail when Right Console is Collapsed */
+          <button
+            type="button"
+            onClick={handleTogglePanelCollapsed}
+            title="点击展开右侧 AI 网阅控制台"
+            aria-label="展开右侧 AI 控制台"
+            className="ml-2 w-10 shrink-0 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] hover:border-[var(--accent)] flex flex-col items-center justify-center gap-2.5 text-[var(--ink-secondary)] hover:text-[var(--accent)] transition-colors cursor-pointer shadow-[var(--shadow-sm)]"
+          >
+            <PanelRightOpen className="w-4 h-4 shrink-0" />
+            {loopRunning && (
+              <span className="w-2 h-2 rounded-full bg-[var(--ok)] animate-pulse" title="自动/半自动运行中" />
+            )}
+            <span
+              className="text-[11.5px] font-semibold tracking-widest"
+              style={{ writingMode: 'vertical-rl' }}
+            >
+              AI 控制台
+            </span>
+            {gradedCount > 0 && (
+              <span className="text-[10px] px-1 py-0.5 rounded-full bg-[var(--ok-soft)] text-[var(--ok)] font-bold tabular-nums">
+                {gradedCount}
+              </span>
+            )}
+          </button>
+        ) : (
+          <>
+            {/* Interactive Drag-Resize Splitter */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖拽调整 AI 控制台宽度"
+              title="左右拖拽调整 AI 控制台宽度 · 双击恢复默认宽度"
+              onPointerDown={handleSplitterPointerDown}
+              onPointerMove={handleSplitterPointerMove}
+              onPointerUp={finishSplitterDrag}
+              onPointerCancel={finishSplitterDrag}
+              onDoubleClick={handleSplitterDoubleClick}
+              className="w-3 shrink-0 cursor-col-resize flex items-center justify-center group select-none touch-none"
+            >
+              <div
+                className={`w-1 h-12 rounded-full transition-colors ${
+                  draggingSplit
+                    ? 'bg-[var(--accent)] h-20'
+                    : 'bg-[var(--border-strong)] group-hover:bg-[var(--accent)]'
+                }`}
+              />
             </div>
+
+            {/* Right AI Grading Companion Panel */}
+            <Card
+              style={{ width: effectivePanelWidth }}
+              className="shrink-0 flex flex-col overflow-hidden"
+            >
+              {/* Panel Header + Mode Switcher */}
+              <div className="px-3 py-2.5 border-b border-[var(--border-subtle)] flex flex-col gap-2 shrink-0">
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Sparkles className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                    <h3 className="text-[13.5px] font-semibold truncate">AI 网阅控制台</h3>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {gradedCount > 0 && <Badge tone="ok">已批 {gradedCount} 份</Badge>}
+                    <Badge tone={profile.roi ? 'ok' : 'neutral'}>
+                      {profile.roi ? '已设读取区' : '整页模式'}
+                    </Badge>
+                    <button
+                      type="button"
+                      onClick={handleTogglePanelCollapsed}
+                      title="收起 AI 控制台"
+                      aria-label="收起 AI 控制台"
+                      className="p-1 rounded-lg text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <PanelRightClose className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
 
             {/* Mode Segmented Switch: Manual / Semi-Auto / Auto */}
             <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[var(--bg-muted)]">
@@ -1115,16 +1364,16 @@ export function ZhixueCompanion({
               )}
             </Button>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center flex-wrap gap-1.5">
               <Input
                 value={manualScore}
                 onChange={(e) => setManualScore(e.target.value)}
                 placeholder="分值"
-                className="h-8 tabular-nums font-bold text-center w-20 shrink-0"
+                className="h-8 tabular-nums font-bold text-center w-16 shrink-0"
               />
               <Button
                 size="sm"
-                className="flex-1"
+                className="flex-1 min-w-[84px]"
                 disabled={!manualScore.trim() || overlayBlocked}
                 onClick={() =>
                   void applyScoreToPage({ scoreText: manualScore, autoSubmit: false })
@@ -1135,7 +1384,7 @@ export function ZhixueCompanion({
               <Button
                 size="sm"
                 variant="primary"
-                className="flex-1"
+                className="flex-1 min-w-[92px]"
                 disabled={!manualScore.trim() || overlayBlocked}
                 onClick={() =>
                   void applyScoreToPage({ scoreText: manualScore, autoSubmit: true })
@@ -1146,6 +1395,8 @@ export function ZhixueCompanion({
             </div>
           </div>
         </Card>
+          </>
+        )}
       </div>
     </div>
   );

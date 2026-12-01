@@ -60,10 +60,13 @@ export class VaultManager {
       recentVaults: [],
       pinnedSpaces: [...DEFAULT_PINNED_SPACES],
       updateMirrorUrl: '',
+      zhixuePanelCollapsed: false,
+      zhixuePanelWidth: 380,
     };
     try {
       if (!fs.existsSync(this.prefsPath)) return fallback;
       const parsed = JSON.parse(fs.readFileSync(this.prefsPath, 'utf8')) as Partial<AppPreferences>;
+      const rawPanelW = Number(parsed.zhixuePanelWidth);
       return {
         themeId: typeof parsed.themeId === 'string' && parsed.themeId ? parsed.themeId : fallback.themeId,
         vaultPath:
@@ -76,6 +79,11 @@ export class VaultManager {
           parsed.pinnedSpaces !== undefined ? sanitizePinnedSpaces(parsed.pinnedSpaces) : [...DEFAULT_PINNED_SPACES],
         updateMirrorUrl:
           typeof parsed.updateMirrorUrl === 'string' ? parsed.updateMirrorUrl.trim().slice(0, 240) : '',
+        zhixuePanelCollapsed: Boolean(parsed.zhixuePanelCollapsed),
+        zhixuePanelWidth:
+          Number.isFinite(rawPanelW) && rawPanelW >= 260 && rawPanelW <= 680
+            ? Math.round(rawPanelW)
+            : fallback.zhixuePanelWidth,
       };
     } catch {
       return fallback;
@@ -95,6 +103,10 @@ export class VaultManager {
   }
 
   updatePreferences(patch: Partial<AppPreferences>): AppPreferences {
+    const nextWidth =
+      patch.zhixuePanelWidth !== undefined && Number.isFinite(Number(patch.zhixuePanelWidth))
+        ? Math.max(260, Math.min(680, Math.round(Number(patch.zhixuePanelWidth))))
+        : undefined;
     this.prefs = {
       ...this.prefs,
       ...(patch.themeId ? { themeId: patch.themeId } : {}),
@@ -103,6 +115,10 @@ export class VaultManager {
       ...(patch.updateMirrorUrl !== undefined
         ? { updateMirrorUrl: String(patch.updateMirrorUrl || '').trim().slice(0, 240) }
         : {}),
+      ...(patch.zhixuePanelCollapsed !== undefined
+        ? { zhixuePanelCollapsed: Boolean(patch.zhixuePanelCollapsed) }
+        : {}),
+      ...(nextWidth !== undefined ? { zhixuePanelWidth: nextWidth } : {}),
     };
     this.savePrefs();
     return this.getPreferences();

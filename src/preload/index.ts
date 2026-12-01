@@ -6,7 +6,7 @@ declare const __APP_VERSION__: string;
 
 const api: WorkbenchApi = {
   platform: process.platform,
-  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.0',
+  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.1',
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
 
   vault: {
@@ -166,6 +166,9 @@ const api: WorkbenchApi = {
     goBack: () => ipcRenderer.invoke('zhixue:goBack'),
     goForward: () => ipcRenderer.invoke('zhixue:goForward'),
     reload: () => ipcRenderer.invoke('zhixue:reload'),
+    setZoom: (factor) => ipcRenderer.invoke('zhixue:setZoom', factor),
+    setAutoFitWidth: (enabled) => ipcRenderer.invoke('zhixue:setAutoFitWidth', enabled),
+    fitWidthNow: () => ipcRenderer.invoke('zhixue:fitWidthNow'),
     captureRegion: (rect) => ipcRenderer.invoke('zhixue:captureRegion', rect),
     getSiteProfile: (url) => ipcRenderer.invoke('zhixue:getSiteProfile', url),
     saveSiteProfile: (patch) => ipcRenderer.invoke('zhixue:saveSiteProfile', patch),

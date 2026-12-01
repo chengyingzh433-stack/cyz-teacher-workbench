@@ -69,6 +69,8 @@ export interface AppPreferences {
   recentVaults: string[];
   pinnedSpaces: PinnableSpace[];
   updateMirrorUrl?: string;
+  zhixuePanelCollapsed?: boolean;
+  zhixuePanelWidth?: number;
 }
 
 export type UpdatePhase =
@@ -466,6 +468,8 @@ export interface ZhixueState {
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
+  zoomFactor: number;
+  autoFitWidth: boolean;
 }
 
 export interface ZhixueRoiRect {
@@ -512,6 +516,8 @@ export interface ZhixueSiteProfile {
   scoreGroupSelector?: string;
   submitSelector?: string;
   autoDelaySec?: number;
+  zoomMode?: 'fit' | 'manual';
+  zoomFactor?: number;
 }
 
 export interface ZhixueApplyScoreResult {

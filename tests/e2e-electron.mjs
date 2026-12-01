@@ -152,6 +152,43 @@ const mockServer = http.createServer((req, res) => {
     res.end(`${mockUpdateSha256}  ${mockUpdateZipName}\n`);
     return;
   }
+  if (req.url === '/wide-login') {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>模拟宽屏网阅登录页 (1200px)</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin:0; min-width:1200px; min-height:100vh; font-family:system-ui,-apple-system,sans-serif; background:linear-gradient(135deg,#0ea5e9,#2563eb); display:flex; align-items:center; justify-content:center; }
+    .shell { width:1160px; display:flex; align-items:center; justify-content:space-between; gap:40px; padding:40px; }
+    .hero { color:#fff; width:640px; }
+    .hero h1 { font-size:38px; margin:0 0 12px; }
+    .hero p { font-size:18px; opacity:.9; }
+    .login-card { width:400px; background:#fff; border-radius:16px; padding:32px; box-shadow:0 20px 50px rgba(0,0,0,0.2); }
+    .login-card h2 { margin:0 0 20px; font-size:22px; color:#0f172a; }
+    .login-card input { width:100%; height:44px; margin-bottom:14px; padding:0 14px; border:1px solid #cbd5e1; border-radius:8px; font-size:15px; }
+    .login-card button { width:100%; height:44px; border:none; border-radius:8px; background:#059669; color:#fff; font-size:16px; font-weight:700; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div class="hero">
+      <h1>智学网宽屏登录模拟 (1200px)</h1>
+      <p>验证窄视口自动缩放适应宽度，以及收起右侧 AI 控制台后的全宽浏览体验。</p>
+    </div>
+    <div class="login-card">
+      <h2>用户登录</h2>
+      <input placeholder="用户名 / 手机号" />
+      <input type="password" placeholder="请输入密码" />
+      <button type="button">立即登录</button>
+    </div>
+  </div>
+</body>
+</html>`);
+    return;
+  }
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   res.end(mockZhixueHtml);
 });
@@ -882,6 +919,92 @@ app.on('browser-window-created', (_ev, win) => {
       fs.writeFileSync(path.join(shotsDir, '15b-zhixue-webview.png'), webviewImg.toPNG());
       console.log(`[E2E SHOT] 15b-zhixue-webview.png (${webviewImg.getSize().width}x${webviewImg.getSize().height})`);
 
+      // 15e. Wide 1200px page auto-fit-to-width + draggable panel resize + collapse/expand panel!
+      const wideLoginUrl = `${mockZhixueUrl}wide-login`;
+      await win.webContents.executeJavaScript(`(() => {
+        const input = document.querySelector('main form input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, ${JSON.stringify(wideLoginUrl)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('main form button[type="submit"]').click();
+      })()`);
+      await sleep(1100);
+
+      const wideBeforeCollapse = {
+        boundsW: childView.getBounds().width,
+        zoom: childView.webContents.getZoomFactor(),
+        innerWidth: await childView.webContents.executeJavaScript(`window.innerWidth`),
+      };
+      assert.ok(
+        wideBeforeCollapse.zoom < 0.85,
+        `1200px wide login page must auto-zoom to fit left viewport (got zoom=${wideBeforeCollapse.zoom}, boundsW=${wideBeforeCollapse.boundsW})`,
+      );
+      assert.ok(
+        wideBeforeCollapse.innerWidth >= 1150,
+        `Auto-fit zoom must let full 1200px login page fit horizontally (got innerWidth=${wideBeforeCollapse.innerWidth})`,
+      );
+      await saveShot(win, '15c-zhixue-wide-autofit.png');
+      const wideWebviewShot = await childView.webContents.capturePage();
+      fs.writeFileSync(path.join(shotsDir, '15c-zhixue-wide-webview.png'), wideWebviewShot.toPNG());
+      console.log(`[E2E SHOT] 15c-zhixue-wide-webview.png (boundsW=${wideBeforeCollapse.boundsW}, zoom=${wideBeforeCollapse.zoom.toFixed(2)})`);
+
+      // Drag the vertical splitter right by 60px (shrinking AI panel width) and verify persistence!
+      const sepRect = await win.webContents.executeJavaScript(`(() => {
+        const sep = document.querySelector('[role="separator"]');
+        if (!sep) throw new Error('Zhixue resize splitter not found');
+        const r = sep.getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`);
+      win.webContents.sendInputEvent({ type: 'mouseMove', x: sepRect.x, y: sepRect.y });
+      await sleep(40);
+      win.webContents.sendInputEvent({ type: 'mouseDown', x: sepRect.x, y: sepRect.y, button: 'left', clickCount: 1 });
+      await sleep(60);
+      win.webContents.sendInputEvent({ type: 'mouseMove', x: sepRect.x + 60, y: sepRect.y, button: 'left' });
+      await sleep(80);
+      win.webContents.sendInputEvent({ type: 'mouseUp', x: sepRect.x + 60, y: sepRect.y, button: 'left', clickCount: 1 });
+      await sleep(350);
+      const prefsAfterResize = JSON.parse(fs.readFileSync(path.join(tmpUserData, 'preferences.json'), 'utf8'));
+      assert.ok(
+        prefsAfterResize.zhixuePanelWidth < 360,
+        `Dragging splitter right must shrink persisted zhixuePanelWidth below 360 (got ${prefsAfterResize.zhixuePanelWidth})`,
+      );
+
+      // Click 收起侧栏 -> verify left WebContentsView expands significantly & zoom automatically scales UP!
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('收起侧栏'));
+        if (!btn) throw new Error('Collapse right panel button not found');
+        btn.click();
+      })()`);
+      await sleep(650);
+      const wideAfterCollapse = {
+        boundsW: childView.getBounds().width,
+        zoom: childView.webContents.getZoomFactor(),
+      };
+      assert.ok(
+        wideAfterCollapse.boundsW > wideBeforeCollapse.boundsW + 200,
+        `Collapsing AI console must widen left WebContentsView by >200px (before=${wideBeforeCollapse.boundsW}, after=${wideBeforeCollapse.boundsW})`,
+      );
+      assert.ok(
+        wideAfterCollapse.zoom > wideBeforeCollapse.zoom + 0.1,
+        `Collapsing AI console must scale auto-fit zoom UP to use extra width (before=${wideBeforeCollapse.zoom}, after=${wideAfterCollapse.zoom})`,
+      );
+      const prefsAfterCollapse = JSON.parse(fs.readFileSync(path.join(tmpUserData, 'preferences.json'), 'utf8'));
+      assert.equal(prefsAfterCollapse.zhixuePanelCollapsed, true, 'Collapsed panel state must persist to preferences.json');
+      await saveShot(win, '15d-zhixue-collapsed.png');
+      const collapsedWebviewShot = await childView.webContents.capturePage();
+      fs.writeFileSync(path.join(shotsDir, '15d-zhixue-collapsed-webview.png'), collapsedWebviewShot.toPNG());
+      console.log(`[E2E SHOT] 15d-zhixue-collapsed-webview.png (boundsW=${wideAfterCollapse.boundsW}, zoom=${wideAfterCollapse.zoom.toFixed(2)})`);
+
+      // Expand panel back cleanly via slim right rail
+      await win.webContents.executeJavaScript(`(() => {
+        const rail = document.querySelector('button[aria-label="展开右侧 AI 控制台"]');
+        if (!rail) throw new Error('Expand rail button not found');
+        rail.click();
+      })()`);
+      await sleep(400);
+      const prefsAfterExpand = JSON.parse(fs.readFileSync(path.join(tmpUserData, 'preferences.json'), 'utf8'));
+      assert.equal(prefsAfterExpand.zhixuePanelCollapsed, false, 'Expanded panel state must persist to preferences.json');
+
       // Step 16: Apps Hub -> verify 6 module cards & customizable sidebar pin/unpin persistence
       await navTo(win, '全部功能中心');
       const hubInit = await win.webContents.executeJavaScript(`(() => {
@@ -1315,7 +1438,7 @@ app.on('browser-window-created', (_ev, win) => {
 
       // Step 23: Real GitHub Auto-Updater check -> download -> SHA-256 verify -> macOS .app staging -> ready UI
       await win.webContents.executeJavaScript(`(() => {
-        const btn = Array.from(document.querySelectorAll('aside button')).find((b) => (b.textContent || '').includes('v1.4.0'));
+        const btn = Array.from(document.querySelectorAll('aside button')).find((b) => (b.textContent || '').includes(${JSON.stringify(expectedVersion)}));
         if (!btn) throw new Error('Sidebar version footer button not found');
         btn.click();
       })()`);

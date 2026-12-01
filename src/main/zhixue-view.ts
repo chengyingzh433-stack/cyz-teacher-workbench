@@ -21,6 +21,12 @@ function originKeyOf(rawUrl: string): string {
   }
 }
 
+function clampZoom(factor: number): number {
+  const n = Number(factor);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0.35, Math.min(1.5, n)) * 100) / 100;
+}
+
 function imageToGrayscale32(img: NativeImage): Uint8Array {
   const resized = img.resize({ width: 32, height: 32, quality: 'good' });
   const buf = resized.toBitmap();
@@ -66,6 +72,16 @@ export class ZhixueCompanionManager {
   private profiles: Record<string, ZhixueSiteProfile> = {};
   private baselineGray: Uint8Array | null = null;
   private prevPollGray: Uint8Array | null = null;
+  private autoFitWidth = true;
+  private detectedDesignWidth: number | null = null;
+  private lastAppliedOrigin = '';
+  private lastBounds: { x: number; y: number; width: number; height: number } | null = null;
+  private fitTimer: ReturnType<typeof setTimeout> | null = null;
+  private settleFitTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastRoiHighlight: { rect: ZhixueRoiRect | null; visible: boolean } = {
+    rect: null,
+    visible: false,
+  };
 
   constructor(
     private getMainWindow: () => BrowserWindow | null,
@@ -118,9 +134,24 @@ export class ZhixueCompanionManager {
       if (this.getLiveWebContents()) this.emitState(this.getState());
     };
     wc.on('did-start-loading', push);
-    wc.on('did-stop-loading', push);
-    wc.on('did-navigate', push);
-    wc.on('did-navigate-in-page', push);
+    wc.on('did-stop-loading', () => {
+      const live = this.getLiveWebContents();
+      if (!live) return;
+      this.syncZoomProfileForUrl(live.getURL() || this.currentUrl, false);
+      push();
+      if (this.autoFitWidth) {
+        this.scheduleAutoFit(80, true);
+      }
+    });
+    const onNav = () => {
+      const live = this.getLiveWebContents();
+      if (!live) return;
+      this.detectedDesignWidth = null;
+      this.syncZoomProfileForUrl(live.getURL() || this.currentUrl, true);
+      push();
+    };
+    wc.on('did-navigate', onNav);
+    wc.on('did-navigate-in-page', onNav);
     wc.on('page-title-updated', push);
     // Forward Escape keypresses from inside the embedded webpage to emergency-stop auto-grading!
     wc.on('before-input-event', (_event, input) => {
@@ -149,6 +180,8 @@ export class ZhixueCompanionManager {
         loading: false,
         canGoBack: false,
         canGoForward: false,
+        zoomFactor: 1,
+        autoFitWidth: this.autoFitWidth,
       };
     }
     return {
@@ -158,6 +191,8 @@ export class ZhixueCompanionManager {
       loading: wc.isLoading(),
       canGoBack: wc.navigationHistory.canGoBack(),
       canGoForward: wc.navigationHistory.canGoForward(),
+      zoomFactor: clampZoom(wc.getZoomFactor()),
+      autoFitWidth: this.autoFitWidth,
     };
   }
 
@@ -165,12 +200,12 @@ export class ZhixueCompanionManager {
     const key = originKeyOf(url || this.getState().url);
     const existing = this.profiles[key];
     if (existing) return { ...existing };
-    return { origin: key, roi: null, autoDelaySec: 1.5 };
+    return { origin: key, roi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
   }
 
   saveSiteProfile(patch: Partial<ZhixueSiteProfile> & { url?: string }): ZhixueSiteProfile {
     const key = patch.origin || originKeyOf(patch.url || this.getState().url);
-    const prev = this.profiles[key] || { origin: key, roi: null, autoDelaySec: 1.5 };
+    const prev = this.profiles[key] || { origin: key, roi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
     const next: ZhixueSiteProfile = {
       origin: key,
       roi: patch.roi !== undefined ? patch.roi : prev.roi,
@@ -181,10 +216,187 @@ export class ZhixueCompanionManager {
         patch.autoDelaySec !== undefined
           ? Math.max(0.5, Math.min(15, Number(patch.autoDelaySec) || 1.5))
           : prev.autoDelaySec ?? 1.5,
+      zoomMode: patch.zoomMode !== undefined ? patch.zoomMode : prev.zoomMode ?? 'fit',
+      zoomFactor:
+        patch.zoomFactor !== undefined ? clampZoom(patch.zoomFactor) : prev.zoomFactor,
     };
     this.profiles[key] = next;
     this.persistProfiles();
     return { ...next };
+  }
+
+  private clearFitTimers() {
+    if (this.fitTimer) {
+      clearTimeout(this.fitTimer);
+      this.fitTimer = null;
+    }
+    if (this.settleFitTimer) {
+      clearTimeout(this.settleFitTimer);
+      this.settleFitTimer = null;
+    }
+  }
+
+  private syncZoomProfileForUrl(url: string, resetIfFit: boolean) {
+    const wc = this.getLiveWebContents();
+    if (!wc) return;
+    const origin = originKeyOf(url);
+    const profile = this.getSiteProfile(url);
+    this.autoFitWidth = profile.zoomMode !== 'manual';
+    if (!this.autoFitWidth) {
+      const target = clampZoom(profile.zoomFactor ?? 1);
+      if (Math.abs(wc.getZoomFactor() - target) >= 0.01) {
+        wc.setZoomFactor(target);
+      }
+    } else if (resetIfFit || origin !== this.lastAppliedOrigin) {
+      if (Math.abs(wc.getZoomFactor() - 1) >= 0.01) {
+        wc.setZoomFactor(1);
+      }
+    }
+    this.lastAppliedOrigin = origin;
+  }
+
+  private scheduleAutoFit(delayMs = 100, withFollowUp = false) {
+    this.clearFitTimers();
+    this.fitTimer = setTimeout(() => {
+      this.fitTimer = null;
+      void this.fitWidthNow();
+    }, delayMs);
+    if (withFollowUp) {
+      // Follow-up pass after SPA frameworks (Vue/React on Zhixuewang) finish mounting login/marking forms
+      this.settleFitTimer = setTimeout(() => {
+        this.settleFitTimer = null;
+        if (this.autoFitWidth) void this.fitWidthNow();
+      }, delayMs + 420);
+    }
+  }
+
+  async setZoom(factor: number): Promise<ZhixueState> {
+    const wc = this.getLiveWebContents();
+    const clamped = clampZoom(factor);
+    this.autoFitWidth = false;
+    this.clearFitTimers();
+    if (wc) {
+      wc.setZoomFactor(clamped);
+      this.saveSiteProfile({ url: wc.getURL() || this.currentUrl, zoomMode: 'manual', zoomFactor: clamped });
+      if (this.lastRoiHighlight.visible && this.lastRoiHighlight.rect) {
+        void this.setRoiHighlight(this.lastRoiHighlight.rect, true);
+      }
+    }
+    const st = this.getState();
+    this.emitState(st);
+    return st;
+  }
+
+  async setAutoFitWidth(enabled: boolean): Promise<ZhixueState> {
+    const wc = this.getLiveWebContents();
+    this.autoFitWidth = Boolean(enabled);
+    this.clearFitTimers();
+    if (wc) {
+      this.saveSiteProfile({
+        url: wc.getURL() || this.currentUrl,
+        zoomMode: this.autoFitWidth ? 'fit' : 'manual',
+        zoomFactor: this.autoFitWidth ? undefined : 1,
+      });
+      if (this.autoFitWidth) {
+        this.detectedDesignWidth = null;
+        wc.setZoomFactor(1);
+        return this.fitWidthNow();
+      }
+      wc.setZoomFactor(1);
+      if (this.lastRoiHighlight.visible && this.lastRoiHighlight.rect) {
+        void this.setRoiHighlight(this.lastRoiHighlight.rect, true);
+      }
+    }
+    const st = this.getState();
+    this.emitState(st);
+    return st;
+  }
+
+  /**
+   * Measures horizontal layout width of the loaded webpage (including min-width & overflow:hidden clipped containers)
+   * and scales WebContentsView zoomFactor cleanly to fit inside the left slot without horizontal cut-off.
+   */
+  async fitWidthNow(): Promise<ZhixueState> {
+    const wc = this.getLiveWebContents();
+    if (!wc || !this.attached || !this.autoFitWidth) {
+      return this.getState();
+    }
+    const bounds = this.view?.getBounds() || this.lastBounds;
+    const viewportW = bounds?.width || 0;
+    if (viewportW < 120) return this.getState();
+
+    try {
+      const metrics = (await wc.executeJavaScript(`(() => {
+        const vw = window.innerWidth || 1;
+        const docEl = document.documentElement;
+        const body = document.body;
+        const scrollWidth = Math.max(docEl ? docEl.scrollWidth : 0, body ? body.scrollWidth : 0);
+        let maxMinW = 0;
+        let maxOverflowRight = 0;
+        const els = document.querySelectorAll(
+          'body, body > div, body > section, main, header, form, table, [class*="login" i], [class*="container" i], [class*="wrapper" i], [class*="content" i], [class*="main" i], [class*="box" i]'
+        );
+        const limit = Math.min(els.length, 90);
+        for (let i = 0; i < limit; i++) {
+          const el = els[i];
+          if (!el || el.id === '__cyz_roi_picker__' || el.id === '__cyz_roi_frame__' || el.id === '__cyz_el_picker__') continue;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          const mw = parseFloat(st.minWidth || '0');
+          if (Number.isFinite(mw) && mw > maxMinW && mw <= 2200) maxMinW = mw;
+          const r = el.getBoundingClientRect();
+          if (r.width > 120 && r.height > 40 && r.width <= 2400) {
+            const rightEdge = r.right + window.scrollX;
+            if (rightEdge > vw + 6 && rightEdge > maxOverflowRight && rightEdge <= 2400) {
+              maxOverflowRight = rightEdge;
+            }
+          }
+        }
+        return {
+          innerWidth: vw,
+          scrollWidth: Math.round(scrollWidth),
+          maxMinW: Math.round(maxMinW),
+          maxOverflowRight: Math.round(maxOverflowRight),
+        };
+      })()`)) as {
+        innerWidth: number;
+        scrollWidth: number;
+        maxMinW: number;
+        maxOverflowRight: number;
+      };
+
+      const overflowW =
+        metrics.scrollWidth > metrics.innerWidth + 6 ? metrics.scrollWidth : 0;
+      const measuredRequired = Math.max(overflowW, metrics.maxMinW, metrics.maxOverflowRight);
+      const curZoom = wc.getZoomFactor() || 1;
+
+      if (measuredRequired > 0) {
+        this.detectedDesignWidth =
+          curZoom >= 0.99
+            ? measuredRequired
+            : Math.max(this.detectedDesignWidth || 0, measuredRequired);
+      } else if (curZoom >= 0.99) {
+        this.detectedDesignWidth = null;
+      }
+
+      const requiredW = this.detectedDesignWidth;
+      const targetZoom =
+        requiredW && requiredW > viewportW + 6
+          ? clampZoom(Math.min(1, viewportW / (requiredW + 12)))
+          : 1;
+
+      if (Math.abs(curZoom - targetZoom) >= 0.01) {
+        wc.setZoomFactor(targetZoom);
+        if (this.lastRoiHighlight.visible && this.lastRoiHighlight.rect) {
+          void this.setRoiHighlight(this.lastRoiHighlight.rect, true);
+        }
+      }
+    } catch {
+      // ignore if page is mid-navigation or crashed
+    }
+    const st = this.getState();
+    this.emitState(st);
+    return st;
   }
 
   async attach(
@@ -200,18 +412,29 @@ export class ZhixueCompanionManager {
       win.contentView.addChildView(view);
       this.attached = true;
     }
-    view.setBounds({
+    const safeBounds = {
       x: Math.max(0, Math.round(bounds.x)),
       y: Math.max(0, Math.round(bounds.y)),
       width: Math.max(100, Math.round(bounds.width)),
       height: Math.max(100, Math.round(bounds.height)),
-    });
+    };
+    this.lastBounds = safeBounds;
+    view.setBounds(safeBounds);
     const targetUrl = url?.trim();
     if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
       this.currentUrl = targetUrl;
+      this.detectedDesignWidth = null;
+      this.syncZoomProfileForUrl(targetUrl, true);
       void wc.loadURL(targetUrl).catch(() => {});
     } else if (!wc.getURL()) {
+      this.detectedDesignWidth = null;
+      this.syncZoomProfileForUrl(this.currentUrl, true);
       void wc.loadURL(this.currentUrl).catch(() => {});
+    } else {
+      this.syncZoomProfileForUrl(wc.getURL(), false);
+      if (this.autoFitWidth) {
+        this.scheduleAutoFit(80, false);
+      }
     }
     const state = this.getState();
     this.emitState(state);
@@ -219,16 +442,34 @@ export class ZhixueCompanionManager {
   }
 
   resize(bounds: { x: number; y: number; width: number; height: number }) {
-    if (!this.view || !this.attached || !this.getLiveWebContents()) return;
-    this.view.setBounds({
+    const wc = this.getLiveWebContents();
+    if (!this.view || !this.attached || !wc) return;
+    const safeBounds = {
       x: Math.max(0, Math.round(bounds.x)),
       y: Math.max(0, Math.round(bounds.y)),
       width: Math.max(100, Math.round(bounds.width)),
       height: Math.max(100, Math.round(bounds.height)),
-    });
+    };
+    const widthChanged = !this.lastBounds || Math.abs(this.lastBounds.width - safeBounds.width) >= 2;
+    this.lastBounds = safeBounds;
+    this.view.setBounds(safeBounds);
+    if (widthChanged && this.autoFitWidth) {
+      if (this.detectedDesignWidth) {
+        const fastZoom =
+          this.detectedDesignWidth > safeBounds.width + 6
+            ? clampZoom(Math.min(1, safeBounds.width / (this.detectedDesignWidth + 12)))
+            : 1;
+        if (Math.abs(wc.getZoomFactor() - fastZoom) >= 0.01) {
+          wc.setZoomFactor(fastZoom);
+          this.emitState(this.getState());
+        }
+      }
+      this.scheduleAutoFit(140, false);
+    }
   }
 
   detach() {
+    this.clearFitTimers();
     const win = this.getMainWindow();
     if (win && !win.isDestroyed() && this.view && this.attached) {
       try {
@@ -313,7 +554,9 @@ export class ZhixueCompanionManager {
       throw new Error('请先打开网阅页面再框选读取区域');
     }
     await this.cancelPickElement();
+    const zoom = wc.getZoomFactor() || 1;
     const result = (await wc.executeJavaScript(`new Promise((resolve) => {
+      const ZOOM = ${Number(zoom.toFixed(4))};
       const OLD = document.getElementById('__cyz_roi_picker__');
       if (OLD) {
         if (typeof OLD.__cyzCancel === 'function') OLD.__cyzCancel();
@@ -376,7 +619,7 @@ export class ZhixueCompanionManager {
         box.style.top = r.y + 'px';
         box.style.width = r.width + 'px';
         box.style.height = r.height + 'px';
-        sizeTag.textContent = Math.round(r.width) + ' × ' + Math.round(r.height) + ' px';
+        sizeTag.textContent = Math.round(r.width * ZOOM) + ' × ' + Math.round(r.height * ZOOM) + ' px';
       };
 
       const placeActions = (r) => {
@@ -436,7 +679,14 @@ export class ZhixueCompanionManager {
       shadow.getElementById('btnCancel').addEventListener('click', () => finish(null));
       shadow.getElementById('topCancel').addEventListener('click', () => finish(null));
     })`)) as ZhixueRoiRect | null;
-    return result ? this.clampRect(result) || null : null;
+    if (!result) return null;
+    const dipRect: ZhixueRoiRect = {
+      x: Math.round(result.x * zoom),
+      y: Math.round(result.y * zoom),
+      width: Math.round(result.width * zoom),
+      height: Math.round(result.height * zoom),
+    };
+    return this.clampRect(dipRect) || null;
   }
 
   async cancelPickRegion(): Promise<void> {
@@ -460,9 +710,22 @@ export class ZhixueCompanionManager {
    * so capturePage(roi) contains 0 border pixels while the teacher always sees the active zone.
    */
   async setRoiHighlight(rect: ZhixueRoiRect | null, visible: boolean): Promise<void> {
+    this.lastRoiHighlight = { rect, visible };
     const wc = this.getLiveWebContents();
     if (!wc) return;
-    const payload = JSON.stringify({ rect: rect ? this.clampRect(rect) : null, visible });
+    const clamped = rect ? this.clampRect(rect) : null;
+    const zoom = wc.getZoomFactor() || 1;
+    const cssRect = clamped
+      ? {
+          x: Math.round(clamped.x / zoom),
+          y: Math.round(clamped.y / zoom),
+          width: Math.round(clamped.width / zoom),
+          height: Math.round(clamped.height / zoom),
+          dipW: clamped.width,
+          dipH: clamped.height,
+        }
+      : null;
+    const payload = JSON.stringify({ rect: cssRect, visible });
     try {
       await wc.executeJavaScript(`(() => {
         const { rect, visible } = ${payload};
@@ -488,7 +751,7 @@ export class ZhixueCompanionManager {
           'width:' + rect.width + 'px',
           'height:' + rect.height + 'px',
         ].join(';');
-        el.innerHTML = '<span style="position:absolute;top:-22px;left:-2px;background:#10b981;color:#052e16;font:700 10.5px/1 system-ui,sans-serif;padding:3px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.2);">AI 读取区 ' + rect.width + '×' + rect.height + '</span>';
+        el.innerHTML = '<span style="position:absolute;top:-22px;left:-2px;background:#10b981;color:#052e16;font:700 10.5px/1 system-ui,sans-serif;padding:3px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.2);">AI 读取区 ' + rect.dipW + '×' + rect.dipH + '</span>';
       })()`);
     } catch {
       // ignore during navigation

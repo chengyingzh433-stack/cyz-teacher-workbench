@@ -90,13 +90,16 @@ export function Badge({
 
 export function Card({
   className,
+  style,
   children,
 }: {
   className?: string;
+  style?: React.CSSProperties;
   children: ReactNode;
 }) {
   return (
     <div
+      style={style}
       className={cn(
         'theme-card bg-[var(--bg-surface)] border border-[var(--border-subtle)] rounded-xl shadow-[var(--shadow-sm)]',
         className,

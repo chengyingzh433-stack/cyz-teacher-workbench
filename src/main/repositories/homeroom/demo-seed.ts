@@ -20,6 +20,9 @@ export function seedDemoHomeroomData(
   const yesterday = addDaysToIsoDate(today, -1);
   const twoDaysAgo = addDaysToIsoDate(today, -2);
   const tomorrow = addDaysToIsoDate(today, 1);
+  const curMonthPrefix = today.slice(0, 7);
+  const inCurMonth = (d: string) => (d.startsWith(curMonthPrefix) ? d : today);
+  const needTodayMeeting = twoDaysAgo.startsWith(curMonthPrefix) ? 0 : 1;
 
   // 1. Recent check-ins, focus minutes & daily journal notes
   ensureDailyRow(db, classId, twoDaysAgo);
@@ -49,9 +52,10 @@ export function seedDemoHomeroomData(
   ensureDailyRow(db, classId, today);
   db.prepare(
     `UPDATE homeroom_daily_logs
-     SET checkin_morning = 1, focus_minutes = 25, notes_json = ?
+     SET checkin_morning = 1, checkin_meeting = ?, focus_minutes = 25, notes_json = ?
      WHERE class_id = ? AND log_date = ?`,
   ).run(
+    needTodayMeeting,
     JSON.stringify([
       {
         id: uid(),
@@ -121,7 +125,7 @@ export function seedDemoHomeroomData(
       membershipId: m2.membershipId,
       studentName: m2.name,
       commType: '一对一单独面谈',
-      commDate: yesterday,
+      commDate: inCurMonth(yesterday),
       reason: '本周物理练习册缺交 1 次，晚自习偶有分心',
       studentPerf: '思维敏捷但计算步骤跳步较多，导致主观题扣分。',
       parentFeedback: '家长反馈近期在家写作业偏晚，愿意配合收管晚间电子设备。',
@@ -136,7 +140,7 @@ export function seedDemoHomeroomData(
       membershipId: m5.membershipId,
       studentName: m5.name,
       commType: '3-5人小组家长会',
-      commDate: twoDaysAgo,
+      commDate: inCurMonth(twoDaysAgo),
       reason: '考前心态微调与作息规律沟通',
       studentPerf: '基础知识扎实，考前偶有紧张情绪。',
       parentFeedback: '家长表示已调整为鼓励式沟通，不再晚间加压刷题。',
@@ -150,7 +154,7 @@ export function seedDemoHomeroomData(
   const classSize = members.length || 32;
   saveCheckBatch(db, {
     classId,
-    checkDate: twoDaysAgo,
+    checkDate: inCurMonth(twoDaysAgo),
     kind: 'attendance',
     title: '早读晨检考勤',
     totalCount: classSize,
@@ -158,7 +162,7 @@ export function seedDemoHomeroomData(
   });
   saveCheckBatch(db, {
     classId,
-    checkDate: yesterday,
+    checkDate: inCurMonth(yesterday),
     kind: 'homework',
     title: '牛顿定律巩固作业',
     totalCount: classSize,
