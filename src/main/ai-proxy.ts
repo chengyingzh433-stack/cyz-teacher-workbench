@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { AppError, type AiChatMessage, type RemoteModelInfo } from '../shared/types';
-import type { AiDiagnosticEntry, AiGateway } from '../shared/ai-engine';
+import { DEFAULT_AI_MAX_TOKENS, type AiDiagnosticEntry, type AiGateway } from '../shared/ai-engine';
 import { formatScore } from '../shared/score-policy';
 import { analyzeExamColumn, cellStatusLabels } from '../shared/gradebook/analysis';
 import {
@@ -64,6 +64,21 @@ export function isLikelyReasoningModel(model: string): boolean {
   return /deepseek-flash|deepseek-reasoner|deepseek-r1|\br1\b|qwq|thinking|\bo1\b|\bo3\b|\bo4\b|gemini-2\.5|seed-1\.|glm-4\.5|glm-z1|kimi-k2-thinking/i.test(
     model,
   );
+}
+
+function parseRetryMaxTokensFrom400(msg: string, currentMax: number | undefined): number | undefined | null {
+  if (currentMax === undefined || !/max_tokens|max_completion_tokens|valid range|too large|must be <=/i.test(msg)) {
+    return null;
+  }
+  const rangeMatch =
+    msg.match(/\[\s*1\s*,\s*(\d+)\s*\]/) ||
+    msg.match(/<=\s*(\d+)/) ||
+    msg.match(/(?:maximum|max|limit|between\s+1\s+and)[^0-9]{0,16}(\d{3,6})/i);
+  const cap = rangeMatch ? Number(rangeMatch[1]) : NaN;
+  if (Number.isFinite(cap) && cap >= 256 && cap < currentMax) {
+    return cap;
+  }
+  return undefined;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -398,18 +413,10 @@ export class MainAiProxy implements AiGateway {
     const resolved = this.keychain.resolveChatRole(role);
     const isDsEndpoint = isDeepSeekEndpoint(resolved.endpoint);
     const isDsFlash = isDeepSeekFlashModel(resolved.model);
-    const isReasoning = isLikelyReasoningModel(resolved.model);
 
-    let reqMaxTokens: number | undefined = opts.maxTokens ?? 2048;
+    let reqMaxTokens: number | undefined = opts.maxTokens ?? DEFAULT_AI_MAX_TOKENS;
     let reqReasoningEffort: 'none' | 'low' | 'high' | undefined =
       opts.reasoningEffort && isDsEndpoint && isDsFlash ? opts.reasoningEffort : undefined;
-    if (isReasoning) {
-      if (isDsEndpoint) {
-        reqMaxTokens = undefined;
-      } else {
-        reqMaxTokens = Math.max(reqMaxTokens, 16384);
-      }
-    }
 
     const hasImages = JSON.stringify(messages).includes('image_url');
     const endpoint = safeEndpointLabel(resolved.endpoint);
@@ -464,31 +471,22 @@ export class MainAiProxy implements AiGateway {
             reqReasoningEffort = undefined;
             continue;
           }
-          if (reqMaxTokens !== undefined && /max_tokens|max_completion_tokens|valid range|too large|must be <=/i.test(msg)) {
-            const rangeMatch = msg.match(/\[\s*1\s*,\s*(\d+)\s*\]/) || msg.match(/<=\s*(\d+)/);
-            const cap = rangeMatch ? Number(rangeMatch[1]) : NaN;
-            const nextMaxTokens =
-              Number.isFinite(cap) && cap >= 256 && cap < reqMaxTokens
-                ? cap
-                : reqMaxTokens > 4096
-                  ? 4096
-                  : undefined;
-            if (nextMaxTokens !== reqMaxTokens) {
-              this.logDiagnostic({
-                event: 'chat_param_retry',
-                role,
-                model: resolved.model,
-                endpoint,
-                status: 400,
-                durationMs: Date.now() - attemptStartedAt,
-                hasImages,
-                maxTokens: reqMaxTokens,
-                reasoningEffort: reqReasoningEffort,
-                error: msg,
-              });
-              reqMaxTokens = nextMaxTokens;
-              continue;
-            }
+          const retryMax = parseRetryMaxTokensFrom400(msg, reqMaxTokens);
+          if (retryMax !== null) {
+            this.logDiagnostic({
+              event: 'chat_param_retry',
+              role,
+              model: resolved.model,
+              endpoint,
+              status: 400,
+              durationMs: Date.now() - attemptStartedAt,
+              hasImages,
+              maxTokens: reqMaxTokens,
+              reasoningEffort: reqReasoningEffort,
+              error: msg,
+            });
+            reqMaxTokens = retryMax;
+            continue;
           }
         }
 
@@ -632,50 +630,64 @@ export class MainAiProxy implements AiGateway {
       }
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (o.key) headers.Authorization = `Bearer ${o.key}`;
-      const startedAt = Date.now();
       const isDsEndpoint = isDeepSeekEndpoint(endpoint);
       const isDsFlash = isDeepSeekFlashModel(o.model);
-      const isReasoning = isLikelyReasoningModel(o.model);
-      const ocrBody: Record<string, unknown> = {
-        model: o.model,
-        stream: false,
-        temperature: 0,
-        messages: [
-          {
-            role: 'system',
-            content:
-              '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
-          },
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
-              { type: 'image_url', image_url: { url: imageDataUrl } },
-            ],
-          },
-        ],
-      };
-      if (!(isDsEndpoint && isReasoning)) {
-        ocrBody.max_tokens = isReasoning ? 16384 : 4096;
-      }
-      if (isDsEndpoint && isDsFlash) {
-        ocrBody.reasoning_effort = 'none';
-      }
-      try {
-        const response = await fetch(endpoint, {
-          method: 'POST',
-          headers,
-          signal,
-          body: JSON.stringify(ocrBody),
-        });
-        const raw = await readBoundedText(response, 2 * 1024 * 1024);
-        const extracted = extractChatResponse(raw);
-        if (!extracted.content.trim()) {
-          throw new AppError('AI_FORMAT', '辅助 OCR 模型返回内容为空');
-        }
-        return extracted.content.trim();
-      } catch (err) {
-        if ((err as Error).name !== 'AbortError') {
+      let reqMaxTokens: number | undefined = DEFAULT_AI_MAX_TOKENS;
+      let reqReasoningEffort: 'none' | undefined = isDsEndpoint && isDsFlash ? 'none' : undefined;
+      const ocrMessages = [
+        {
+          role: 'system',
+          content:
+            '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
+            { type: 'image_url', image_url: { url: imageDataUrl } },
+          ],
+        },
+      ];
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const startedAt = Date.now();
+        const ocrBody: Record<string, unknown> = {
+          model: o.model,
+          stream: false,
+          temperature: 0,
+          messages: ocrMessages,
+        };
+        if (reqMaxTokens !== undefined) ocrBody.max_tokens = reqMaxTokens;
+        if (reqReasoningEffort !== undefined) ocrBody.reasoning_effort = reqReasoningEffort;
+        try {
+          const response = await fetch(endpoint, {
+            method: 'POST',
+            headers,
+            signal,
+            body: JSON.stringify(ocrBody),
+          });
+          const raw = await readBoundedText(response, 2 * 1024 * 1024);
+          const extracted = extractChatResponse(raw);
+          if (!extracted.content.trim()) {
+            throw new AppError('AI_FORMAT', '辅助 OCR 模型返回内容为空');
+          }
+          return extracted.content.trim();
+        } catch (err) {
+          if ((err as Error).name === 'AbortError') throw err;
+          const msg = (err as Error).message || String(err);
+          const statusMatch = msg.match(/HTTP (\d{3})/);
+          const statusCode = statusMatch ? Number(statusMatch[1]) : undefined;
+          if (attempt === 0 && statusCode === 400) {
+            if (reqReasoningEffort !== undefined && /reasoning_effort|thinking|unrecognized|unknown/i.test(msg)) {
+              reqReasoningEffort = undefined;
+              continue;
+            }
+            const retryMax = parseRetryMaxTokensFrom400(msg, reqMaxTokens);
+            if (retryMax !== null) {
+              reqMaxTokens = retryMax;
+              continue;
+            }
+          }
           this.logDiagnostic({
             event: 'ocr_error',
             role: 'ocr',
@@ -683,11 +695,13 @@ export class MainAiProxy implements AiGateway {
             endpoint: safeEndpointLabel(endpoint),
             durationMs: Date.now() - startedAt,
             hasImages: true,
-            error: (err as Error).message,
+            maxTokens: reqMaxTokens,
+            error: msg,
           });
+          throw err;
         }
-        throw err;
       }
+      throw new AppError('AI_FORMAT', '辅助 OCR 模型返回内容为空');
     }
 
     const endpoint = validateApiBaseUrl(o.url, 'OCR 接口地址').toString();
@@ -807,7 +821,7 @@ export class MainAiProxy implements AiGateway {
     const reply = await this.chatCompletion(
       'general',
       [{ role: 'system', content: systemPrompt }, ...recentMessages],
-      { maxTokens: 2048, temperature: 0.3 },
+      { maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.3 },
     );
 
     return { reply, sentPreview: contextText };
@@ -853,7 +867,7 @@ export class MainAiProxy implements AiGateway {
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
       ],
-      { maxTokens: 2048, temperature: 0.55 },
+      { maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.55 },
     );
     return { content: content.trim() };
   }

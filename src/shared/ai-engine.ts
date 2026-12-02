@@ -1,6 +1,8 @@
 import { AppError, type Rubric } from './types';
 import { calculateScores, parsePoints, points, type ScoreInput } from './score-policy';
 
+export const DEFAULT_AI_MAX_TOKENS = 128000;
+
 export interface AiDiagnosticEntry {
   event: string;
   role?: 'vision' | 'judge' | 'general' | 'ocr';
@@ -919,7 +921,7 @@ export async function breakdownReferenceAnswer(
         { role: 'system', content: sys },
         { role: 'user', content: ocrUserText },
       ],
-      { signal, maxTokens: 8192, temperature: 0.1, reasoningEffort: 'low' },
+      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.1, reasoningEffort: 'low' },
     );
   };
 
@@ -931,7 +933,7 @@ export async function breakdownReferenceAnswer(
         { role: 'system', content: sys },
         { role: 'user', content: userContent },
       ],
-      { signal, maxTokens: 8192, temperature: 0.1, reasoningEffort: 'low' },
+      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.1, reasoningEffort: 'low' },
     );
   } catch (err) {
     if ((err as Error).name === 'AbortError' || !hasImages) throw err;
@@ -999,7 +1001,7 @@ export async function breakdownReferenceAnswer(
             { role: 'system', content: sys },
             { role: 'user', content: reformatUser },
           ],
-          { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
+          { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
         );
         norm = parseOrThrow(reformatted);
         recovered = true;
@@ -1137,7 +1139,7 @@ export async function runBlindScanStage(
         { role: 'system', content: blindSystem },
         { role: 'user', content: userParts },
       ],
-      { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
+      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
     ),
     Promise.all(
       params.imageDataUrls.map(async (url) => {
@@ -1277,7 +1279,7 @@ export async function runScoringStage(
       { role: 'system', content: judgeSystem },
       { role: 'user', content: judgeUser },
     ],
-    { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
+    { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
   );
 
   let parsed: { adoptions?: unknown[]; overallComment?: unknown };

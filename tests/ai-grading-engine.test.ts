@@ -371,7 +371,7 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  // 1. deepseek-flash on api.deepseek.com: omits max_tokens & passes reasoning_effort:'low'
+  // 1. deepseek-flash on api.deepseek.com: sends max_tokens:128000 & passes reasoning_effort:'low'
   kc.save({
     general: { provider: 'deepseek', url: '', model: 'deepseek-flash', key: 'ds-test-key' },
     vision: { mode: 'inherit', url: '', model: '' },
@@ -408,7 +408,7 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
     imageGate: clearGate,
   });
   assert.equal(scanRes.restoredText, 'F = ma');
-  assert.equal('max_tokens' in dsPayloads[0], false, 'deepseek-flash on DeepSeek endpoint must omit max_tokens');
+  assert.equal(dsPayloads[0].max_tokens, 128000);
   assert.equal(dsPayloads[0].reasoning_effort, 'low');
 
   // 2. deepseek-flash exhausting reasoning even with 'low' automatically retries ONCE with 'none'
@@ -452,7 +452,7 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
   assert.deepEqual(flashRetryEfforts, ['low', 'none']);
   assert.equal(breakdownOut.criteria.length, 1);
 
-  // 3. Non-DeepSeek provider (DashScope qwen-vl-max): sends max_tokens:8192 and NO reasoning_effort
+  // 3. Non-DeepSeek provider (DashScope qwen-vl-max): sends max_tokens:128000 and NO reasoning_effort
   kc.save({
     general: {
       provider: 'custom',
@@ -504,10 +504,29 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
   });
   assert.equal(scoreOut.totalUnits, 400);
   assert.equal('reasoning_effort' in qwenPayloads[0], false);
-  assert.equal(qwenPayloads[0].max_tokens, 8192);
+  assert.equal(qwenPayloads[0].max_tokens, 128000);
   assert.equal(qwenPayloads[1].max_tokens, 4096, 'HTTP 400 max_tokens limit must auto-retry with cap 4096');
 
-  // 4. Unknown custom thinking model exhausting max_tokens automatically retries ONCE without max_tokens
+  // 4. HTTP 400 rejecting max_tokens:128000 without numeric cap retries ONCE with max_tokens omitted
+  const noCapPayloads: Array<Record<string, unknown>> = [];
+  let noCapCall = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    noCapCall++;
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    noCapPayloads.push(body);
+    if (noCapCall === 1) {
+      return new Response('Invalid max_tokens: value too large for this model', { status: 400 });
+    }
+    return new Response(JSON.stringify({ choices: [{ finish_reason: 'stop', message: { content: 'ok' } }] }), {
+      status: 200,
+    });
+  }) as typeof fetch;
+  const noCapOut = await proxy.chatCompletion('judge', [{ role: 'user', content: 'hi' }]);
+  assert.equal(noCapOut, 'ok');
+  assert.equal(noCapPayloads[0].max_tokens, 128000);
+  assert.equal('max_tokens' in noCapPayloads[1], false);
+
+  // 5. Unknown custom thinking model exhausting max_tokens:128000 automatically retries ONCE without max_tokens
   kc.save({
     general: {
       provider: 'custom',
@@ -559,6 +578,6 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
     imageGate: clearGate,
   });
   assert.equal(customOut.restoredText, 'v = 10 m/s');
-  assert.equal(customPayloads[0].max_tokens, 8192);
+  assert.equal(customPayloads[0].max_tokens, 128000);
   assert.equal('max_tokens' in customPayloads[1], false, 'Unknown thinking model retry must omit max_tokens');
 });

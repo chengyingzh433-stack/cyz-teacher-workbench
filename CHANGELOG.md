@@ -4,6 +4,17 @@
 
 ---
 
+## 1.4.6 全局 AI 请求统一 max_tokens = 128000 与小上限网关自适应降级 · 2026-12-03
+
+按需将工作台内所有 AI 模型调用的输出上限统一为 `128000` tokens（`DEFAULT_AI_MAX_TOKENS`），同时保证对较小上限网关与模型的向后兼容：
+
+- **全站统一 `max_tokens: 128000`**（[ai-engine.ts](src/shared/ai-engine.ts)、[ai-proxy.ts](src/main/ai-proxy.ts)、[service.ts](src/main/question-bank/ocr/service.ts)）：
+  - 统一参考答案拆点、盲识图、逐点判分、辅助 OCR 识图、学情助教、班主任素材改写以及物理题库识图全部默认以 `max_tokens: 128000` 发起请求，不再对思考模型省略或截短上限，充分覆盖超长手写公式与思考链输出。
+- **HTTP 400 上限自适应降级重试**（[ai-proxy.ts](src/main/ai-proxy.ts)）：
+  - `chatCompletion()` 与 `runOcr()` 共用上限解析器：当阿里云百炼、智谱或私有中转网关因模型自身单次输出上限小于 `128000` 返回 HTTP 400（如 `valid range is [1, 4096]`、`maximum is 8192`）时，自动解析报错上限降级重试 1 次；若未给出明确数值则自动省略 `max_tokens` 重试 1 次。
+
+---
+
 ## 1.4.5 修复 deepseek-flash 等深度思考视觉模型识图超限与分值冲突空正文 · 2026-12-03
 
 基于实机 `ai-diagnostics.log` 定位并彻底解决 `deepseek-flash` 等默认开启深度思考的视觉模型在参考答案拆点与学生答卷盲识图时因思考过程耗尽输出配额导致的 `finish_reason=length` 空正文报错：

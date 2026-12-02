@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import { unzipSync } from 'fflate';
+import { DEFAULT_AI_MAX_TOKENS } from '../../../shared/ai-engine';
 import { AppError } from '../../../shared/types';
 import type { EditableDocument, QuestionAssetDTO } from '../../../shared/qbank/editable';
 import type {
@@ -159,7 +160,7 @@ export async function runQuestionOcr(params: {
             ],
           },
         ],
-        { temperature: 0.1, maxTokens: 4096 },
+        { temperature: 0.1, maxTokens: DEFAULT_AI_MAX_TOKENS, reasoningEffort: 'low' },
       );
     } else {
       const doc2x = keychain.resolveDoc2x();
