@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Plus, Sparkles, Trash2 } from 'lucide-react';
+import { ClipboardPaste, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { GradingItemDetail } from '../../../shared/types';
 import { blobToDataUrl } from '../../../shared/ai-engine';
 import { parsePoints, points } from '../../../shared/score-policy';
+import { appendUniqueDataUrls, filesToAppendedDataUrls, pickImageFilesFromDataTransfer } from '../../components/ui/clipboardImages';
 import { Button, Dropzone, Input, Modal, Textarea } from '../../components/ui/primitives';
 
 interface CriterionDraft {
@@ -62,14 +63,15 @@ export function GradingItemModal({
     }
   }, [open, editingItem, nextItemNumber]);
 
-  async function runAiBreakdown() {
+  async function runAiBreakdown(imagesOverride?: string[]) {
+    const useImgs = imagesOverride ?? iRefImgs;
     setAiBreaking(true);
     try {
       const totalHint = iCriteria.reduce((s, c) => s + (Number(c.maxScore) || 0), 0);
       const res = await window.workbenchApi.ai.breakdownReference({
         prompt: iPrompt,
         referenceAnswer: iRefAns,
-        referenceImageDataUrls: iRefImgs,
+        referenceImageDataUrls: useImgs,
         totalScoreHint: totalHint > 0 ? String(totalHint) : undefined,
       });
       if (res.referenceAnswer) setIRefAns(res.referenceAnswer);
@@ -81,11 +83,53 @@ export function GradingItemModal({
           stepScore: c.stepScore,
         })),
       );
-      onNotify(`AI 已自动拆解出 ${res.criteria.length} 条评分点，请核对后保存`);
+      onNotify(
+        `AI 已${useImgs.length ? '识图并' : ''}自动拆解出 ${res.criteria.length} 条评分点，请核对后保存`,
+      );
     } catch (e) {
       onNotify((e as Error).message, 'err');
     } finally {
       setAiBreaking(false);
+    }
+  }
+
+  async function handlePasteImages(e: React.ClipboardEvent) {
+    const imgFiles = pickImageFilesFromDataTransfer(e.clipboardData, 4);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      const next = await filesToAppendedDataUrls(iRefImgs, imgFiles, 4);
+      setIRefImgs(next);
+      await runAiBreakdown(next);
+      return;
+    }
+    const plain = e.clipboardData?.getData('text/plain') || '';
+    if (!plain.trim()) {
+      try {
+        const shot = await window.workbenchApi.readClipboardImage();
+        if (shot) {
+          e.preventDefault();
+          const next = appendUniqueDataUrls(iRefImgs, [shot.dataUrl], 4);
+          setIRefImgs(next);
+          await runAiBreakdown(next);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function handlePasteClipboardImageBtn() {
+    try {
+      const shot = await window.workbenchApi.readClipboardImage();
+      if (!shot) {
+        onNotify('剪贴板中暂无图片，请先截图或复制答案图片后重试', 'err');
+        return;
+      }
+      const next = appendUniqueDataUrls(iRefImgs, [shot.dataUrl], 4);
+      setIRefImgs(next);
+      await runAiBreakdown(next);
+    } catch (e) {
+      onNotify((e as Error).message || '读取剪贴板图片失败', 'err');
     }
   }
 
@@ -138,7 +182,7 @@ export function GradingItemModal({
         </>
       }
     >
-      <div className="flex flex-col gap-3.5">
+      <div className="flex flex-col gap-3.5" onPaste={(e) => void handlePasteImages(e)}>
         <div className="grid grid-cols-4 gap-3">
           <label className="flex flex-col gap-1 text-xs font-medium">
             题号 *
@@ -151,27 +195,59 @@ export function GradingItemModal({
         </div>
 
         <div className="flex flex-col gap-1.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium">参考答案（用于 AI 自动拆点与阶段二判分）</span>
-            <Button size="xs" variant="soft" disabled={aiBreaking} onClick={() => void runAiBreakdown()}>
-              <Sparkles className="w-3.5 h-3.5" /> {aiBreaking ? 'AI 拆解中…' : 'AI 一键拆解得分点'}
-            </Button>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-xs font-medium">参考答案（支持文字或直接 ⌘V/Ctrl+V 粘贴答案截图自动识图拆点）</span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={aiBreaking}
+                onClick={() => void handlePasteClipboardImageBtn()}
+              >
+                <ClipboardPaste className="w-3.5 h-3.5" /> 粘贴剪贴板图片
+              </Button>
+              <Button size="xs" variant="soft" disabled={aiBreaking} onClick={() => void runAiBreakdown()}>
+                <Sparkles className="w-3.5 h-3.5" /> {aiBreaking ? 'AI 拆解中…' : 'AI 一键拆解得分点'}
+              </Button>
+            </div>
           </div>
           <Textarea
             rows={3}
             value={iRefAns}
             onChange={(e) => setIRefAns(e.target.value)}
-            placeholder="粘贴参考答案公式与给分步骤，或下方上传参考答案照片…"
+            placeholder="粘贴参考答案公式与给分步骤，或直接粘贴/拖拽参考答案截图自动识别…"
           />
           <Dropzone
             accept="image/png,image/jpeg,image/webp"
-            title="上传参考答案照片（可选，支持图文拆点）"
+            title="上传/拖入参考答案照片（支持自动识图并拆出得分点）"
             fileName={iRefImgs.length ? `已添加 ${iRefImgs.length} 张参考图` : undefined}
             onFiles={async (files) => {
               const urls = await Promise.all(files.slice(0, 4).map(blobToDataUrl));
-              setIRefImgs(urls);
+              const next = appendUniqueDataUrls(iRefImgs, urls, 4);
+              setIRefImgs(next);
+              await runAiBreakdown(next);
             }}
           />
+          {iRefImgs.length > 0 && (
+            <div className="flex items-center gap-2 flex-wrap pt-0.5">
+              {iRefImgs.map((url, idx) => (
+                <div
+                  key={idx}
+                  className="relative w-14 h-14 rounded-lg overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+                >
+                  <img src={url} alt={`参考图 ${idx + 1}`} className="w-full h-full object-cover" />
+                  <button
+                    type="button"
+                    title="移除参考图"
+                    onClick={() => setIRefImgs((prev) => prev.filter((_, i) => i !== idx))}
+                    className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-col gap-2">

@@ -6,8 +6,9 @@ declare const __APP_VERSION__: string;
 
 const api: WorkbenchApi = {
   platform: process.platform,
-  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.2',
+  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.3',
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
+  readClipboardImage: () => ipcRenderer.invoke('app:readClipboardImage'),
 
   vault: {
     getInfo: () => ipcRenderer.invoke('vault:getInfo'),
@@ -179,6 +180,7 @@ const api: WorkbenchApi = {
     pickElement: (role) => ipcRenderer.invoke('zhixue:pickElement', role),
     cancelPickElement: () => ipcRenderer.invoke('zhixue:cancelPickElement'),
     applyScore: (params) => ipcRenderer.invoke('zhixue:applyScore', params),
+    diagnosePage: () => ipcRenderer.invoke('zhixue:diagnosePage'),
     markPaperBaseline: (rect) => ipcRenderer.invoke('zhixue:markPaperBaseline', rect),
     checkPaperChanged: (rect) => ipcRenderer.invoke('zhixue:checkPaperChanged', rect),
     fillScore: (scoreText, selectorHint) =>

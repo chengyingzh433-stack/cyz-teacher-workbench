@@ -148,6 +148,7 @@ export interface WorkbenchApi {
   platform: string;
   appVersion: string;
   openExternal: (url: string) => Promise<void>;
+  readClipboardImage: () => Promise<{ dataUrl: string; width: number; height: number } | null>;
 
   // Vault & Preferences
   vault: {
@@ -452,17 +453,24 @@ export interface WorkbenchApi {
     setRoiHighlight: (rect: ZhixueRoiRect | null, visible: boolean) => Promise<void>;
     crawlControls: (hints?: {
       scoreGroupSelector?: string;
+      scoreGroupFrameUrl?: string;
       submitSelector?: string;
+      submitFrameUrl?: string;
     }) => Promise<ZhixueCrawledControls>;
-    pickElement: (role: 'score-group' | 'submit') => Promise<{ selector: string; label: string } | null>;
+    pickElement: (role: 'score-group' | 'submit') => Promise<{ selector: string; label: string; frameUrl?: string } | null>;
     cancelPickElement: () => Promise<void>;
     applyScore: (params: {
       scoreText: string;
       optionId?: string;
+      frameUrl?: string;
       autoSubmit?: boolean;
       scoreGroupSelector?: string;
+      scoreGroupFrameUrl?: string;
       submitSelector?: string;
+      submitFrameUrl?: string;
+      inferredMax?: number | null;
     }) => Promise<ZhixueApplyScoreResult>;
+    diagnosePage: () => Promise<string>;
     markPaperBaseline: (rect?: ZhixueRoiRect) => Promise<void>;
     checkPaperChanged: (rect?: ZhixueRoiRect) => Promise<ZhixuePaperChangeResult>;
     fillScore: (scoreText: string, selectorHint?: string) => Promise<{ ok: boolean; detail: string }>;

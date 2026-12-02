@@ -4,6 +4,21 @@
 
 ---
 
+## 1.4.3 网阅自动爬取跨框架重构与参考答案贴图自动识图拆点 · 2026-12-03
+
+全面重铸「智学网伴侣」得分控件自动探测引擎，并为阅卷细则/参考答案补充剪贴板与拖图自动识图拆点能力：
+
+- **跨源 iframe / Shadow DOM 自动爬取得分选项重构**（[zhixue-crawl-utils.ts](src/main/zhixue-crawl-utils.ts)、[zhixue-view.ts](src/main/zhixue-view.ts)）：
+  - 基于 Electron `WebContents.mainFrame.framesInSubtree` 与递归 `shadowRoot` 穿透，解决原先无法进入跨域阅卷子框架或 Web Component 的盲区；新增轻量「复制页面结构诊断」（[ZhixueCompanion.tsx](src/renderer/features/zhixue/ZhixueCompanion.tsx)）。
+  - 重写标签解析与聚类评分：兼容小数/半步长（`0.5` / `.5`）、快捷键尾注（`3(F3)`、`3 快捷键3`、`3 · K3`）、`满分(6)` / `零分` / 扣分按钮与表格单元格，同时严格屏蔽顶部 `1..N` 分页条、题号栏与百分比干扰项，识别胜出后自动清除其他框架残留标记。
+  - 扩展 Element-UI（`.el-input__inner`）/ AntD / `contenteditable` 无 placeholder 打分输入框识别；提交换卷导致 SPA DOM 重建后，自动触发按钮优先静默重探自愈。
+  - 纯输入框模式（仅有框无快捷按钮）自动按当前细则满分与步长生成快捷填分按钮。
+- **参考答案 & 得分点支持复制/粘贴/拖入图片自动识图拆点**（[ZhixueRubricCard.tsx](src/renderer/features/zhixue/ZhixueRubricCard.tsx)、[GradingItemModal.tsx](src/renderer/features/grading/GradingItemModal.tsx)、[ai-engine.ts](src/shared/ai-engine.ts)、[ipc-handlers.ts](src/main/ipc-handlers.ts)）：
+  - 支持直接 `⌘V` / `Ctrl+V` 粘贴截图、拖放图片、点击「贴图拆点」（基于 Electron 45 `clipboard.read()` 读取系统剪贴板图片）及选图上传，自动调用视觉模型识别公式与分值标注、填入参考答案、拆解得分点并同步满分与步长；若所选模型不支持图片且配置了辅助 OCR，自动走 OCR + 文字推理兜底。
+  - 修正「本题评分细则」空答案时状态徽章误标「已就绪」的问题（未填答案/图片时显示「待填答案」）。
+
+---
+
 ## 1.4.2 自动更新后彻底清理旧版本残留与安装包 · 2026-12-02
 
 完善应用内自动更新的收尾与磁盘洁净度机制，确保跨版本更新完成后仅保留干净的新版应用，不留旧版程序与安装包垃圾：

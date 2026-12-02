@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, ClipboardPaste, ImagePlus, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ExamDetail, ExamSummary, Rubric } from '../../../shared/types';
 import { formatScore, parsePoints } from '../../../shared/score-policy';
+import { appendUniqueDataUrls, filesToAppendedDataUrls, pickImageFilesFromDataTransfer } from '../../components/ui/clipboardImages';
 import { Badge, Button, Input, Select, Textarea } from '../../components/ui/primitives';
 
 export interface QuickCriterionDraft {
@@ -38,10 +39,14 @@ export function ZhixueRubricCard({
   // Quick inline rubric (works immediately without creating an ExamCenter exam)
   const [prompt, setPrompt] = useState('');
   const [refAnswer, setRefAnswer] = useState('');
+  const [refImages, setRefImages] = useState<string[]>([]);
+  const [expandImageIdx, setExpandImageIdx] = useState<number | null>(null);
+  const [draggingImg, setDraggingImg] = useState(false);
   const [maxScore, setMaxScore] = useState('6');
   const [stepScore, setStepScore] = useState('1');
   const [criteria, setCriteria] = useState<QuickCriterionDraft[]>([]);
   const [breakingDown, setBreakingDown] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Optional binding to existing ExamCenter rubric
   const [examId, setExamId] = useState(exams[0]?.id || '');
@@ -61,6 +66,10 @@ export function ZhixueRubricCard({
   }, [source, examId]);
 
   const activeExamItem = examDetail?.gradingItems.find((i) => i.id === itemId) || null;
+
+  const hasQuickContent = Boolean(
+    refAnswer.trim() || refImages.length > 0 || criteria.length > 0 || prompt.trim(),
+  );
 
   // Build valid inline Rubric from quick settings
   const quickRubric = useMemo<Rubric | null>(() => {
@@ -103,8 +112,8 @@ export function ZhixueRubricCard({
       }
     }
 
-    // Even with zero split points, allow immediate grading as a single holistic criterion
-    if (!refAnswer.trim() && !prompt.trim() && fallbackMax <= 0) return null;
+    // Require actual reference answer / images / prompt / criteria before marking rubric ready
+    if (!refAnswer.trim() && refImages.length === 0 && !prompt.trim()) return null;
     return {
       id: 'zhixue-inline-rubric',
       itemId: 'zhixue-inline-item',
@@ -125,7 +134,7 @@ export function ZhixueRubricCard({
       ],
       createdAt: new Date().toISOString(),
     };
-  }, [criteria, maxScore, stepScore, refAnswer, prompt]);
+  }, [criteria, maxScore, stepScore, refAnswer, refImages.length, prompt]);
 
   const activeState = useMemo<ActiveZhixueRubric>(() => {
     if (source === 'exam') {
@@ -153,7 +162,7 @@ export function ZhixueRubricCard({
       prompt: prompt.trim(),
       summary: quickRubric
         ? `现场细则 · 满分 ${formatScore(totalU)} 分 · ${criteria.length ? `${ptsCount} 个得分点` : '综合按步长给分'}`
-        : '请填满分与参考答案',
+        : '粘贴答案文字或答案截图自动拆点',
     };
   }, [source, activeExamItem, quickRubric, prompt, criteria.length]);
 
@@ -161,9 +170,10 @@ export function ZhixueRubricCard({
     onChange(activeState);
   }, [activeState, onChange]);
 
-  async function handleAiBreakdown() {
-    if (!refAnswer.trim() && !prompt.trim()) {
-      onNotify('请先输入参考答案或题干，再使用 AI 一键拆得分点', 'err');
+  async function handleAiBreakdown(imagesOverride?: string[]) {
+    const useImages = imagesOverride ?? refImages;
+    if (!refAnswer.trim() && !prompt.trim() && !useImages.length) {
+      onNotify('请先粘贴参考答案文字或截图图片，再使用 AI 一键拆得分点', 'err');
       return;
     }
     setBreakingDown(true);
@@ -171,20 +181,49 @@ export function ZhixueRubricCard({
       const res = await window.workbenchApi.ai.breakdownReference({
         prompt: prompt.trim(),
         referenceAnswer: refAnswer.trim(),
-        referenceImageDataUrls: [],
+        referenceImageDataUrls: useImages,
         totalScoreHint: maxScore.trim() || undefined,
       });
+      if (res.referenceAnswer) setRefAnswer(res.referenceAnswer);
       if (res.criteria.length) {
-        setCriteria(
-          res.criteria.map((c, idx) => ({
-            id: `quick-c-${Date.now()}-${idx}`,
-            description: c.description,
-            maxScore: c.maxScore || '1',
-            stepScore: c.stepScore || stepScore || '1',
-          })),
+        const nextCriteria = res.criteria.map((c, idx) => ({
+          id: `quick-c-${Date.now()}-${idx}`,
+          description: c.description,
+          maxScore: c.maxScore || '1',
+          stepScore: c.stepScore || stepScore || '1',
+        }));
+        setCriteria(nextCriteria);
+
+        // Sync maxScore & stepScore from extracted criteria
+        let sumUnits = 0;
+        let minStepUnits = Infinity;
+        const exclusiveGroupMax = new Map<string, number>();
+        for (const c of res.criteria) {
+          try {
+            const mU = parsePoints(c.maxScore || '0');
+            const stU = parsePoints(c.stepScore || '0');
+            if (c.exclusiveGroup) {
+              exclusiveGroupMax.set(
+                c.exclusiveGroup,
+                Math.max(exclusiveGroupMax.get(c.exclusiveGroup) || 0, mU),
+              );
+            } else {
+              sumUnits += mU;
+            }
+            if (stU > 0 && stU < minStepUnits) minStepUnits = stU;
+          } catch {
+            // ignore non-numeric edge
+          }
+        }
+        for (const v of exclusiveGroupMax.values()) sumUnits += v;
+        if (sumUnits > 0) setMaxScore(formatScore(sumUnits));
+        if (Number.isFinite(minStepUnits) && minStepUnits > 0) {
+          setStepScore(formatScore(minStepUnits));
+        }
+
+        onNotify(
+          `已${useImages.length ? '识图并' : ''}自动拆解 ${res.criteria.length} 个得分点${sumUnits > 0 ? `（总分 ${formatScore(sumUnits)} 分）` : ''}，可直接开批！`,
         );
-        if (res.referenceAnswer && !refAnswer.trim()) setRefAnswer(res.referenceAnswer);
-        onNotify(`已自动拆解 ${res.criteria.length} 个得分点，可直接开批！`);
       } else {
         onNotify('AI 未返回有效得分点，请手动添加', 'err');
       }
@@ -195,8 +234,82 @@ export function ZhixueRubricCard({
     }
   }
 
+  async function ingestImagesAndBreakdown(incomingDataUrls: string[]) {
+    const nextImgs = appendUniqueDataUrls(refImages, incomingDataUrls, 4);
+    setRefImages(nextImgs);
+    setSource('quick');
+    setExpanded(true);
+    await handleAiBreakdown(nextImgs);
+  }
+
+  async function handlePasteClipboardButton() {
+    try {
+      const shot = await window.workbenchApi.readClipboardImage();
+      if (!shot) {
+        onNotify('剪贴板里没有图片（请先截图或右键复制答案图片）', 'err');
+        return;
+      }
+      await ingestImagesAndBreakdown([shot.dataUrl]);
+    } catch (e) {
+      onNotify((e as Error).message || '读取剪贴板图片失败', 'err');
+    }
+  }
+
+  async function handleCardPaste(e: React.ClipboardEvent) {
+    const imgFiles = pickImageFilesFromDataTransfer(e.clipboardData, 4);
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      const nextImgs = await filesToAppendedDataUrls(refImages, imgFiles, 4);
+      setRefImages(nextImgs);
+      setSource('quick');
+      setExpanded(true);
+      await handleAiBreakdown(nextImgs);
+      return;
+    }
+    const plain = e.clipboardData?.getData('text/plain') || '';
+    if (!plain.trim()) {
+      try {
+        const shot = await window.workbenchApi.readClipboardImage();
+        if (shot) {
+          e.preventDefault();
+          await ingestImagesAndBreakdown([shot.dataUrl]);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async function handleCardDrop(e: React.DragEvent) {
+    const imgFiles = pickImageFilesFromDataTransfer(e.dataTransfer, 4);
+    if (!imgFiles.length) {
+      setDraggingImg(false);
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    setDraggingImg(false);
+    const nextImgs = await filesToAppendedDataUrls(refImages, imgFiles, 4);
+    setRefImages(nextImgs);
+    setSource('quick');
+    setExpanded(true);
+    await handleAiBreakdown(nextImgs);
+  }
+
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] overflow-hidden shrink-0">
+    <div
+      onPaste={(e) => void handleCardPaste(e)}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDraggingImg(true);
+      }}
+      onDragLeave={() => setDraggingImg(false)}
+      onDrop={(e) => void handleCardDrop(e)}
+      className={`rounded-xl border bg-[var(--bg-canvas)] overflow-hidden shrink-0 transition-colors ${
+        draggingImg ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25' : 'border-[var(--border-subtle)]'
+      }`}
+    >
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
@@ -215,8 +328,8 @@ export function ZhixueRubricCard({
           <span className="text-[11px] text-[var(--accent)] font-medium">
             {expanded ? '收起' : '设答案/细则'}
           </span>
-          <Badge tone={activeState.rubric ? 'ok' : 'warn'}>
-            {activeState.rubric ? '已就绪' : '待配置'}
+          <Badge tone={source === 'exam' ? (activeState.rubric ? 'ok' : 'warn') : hasQuickContent && activeState.rubric ? 'ok' : 'warn'}>
+            {source === 'exam' ? (activeState.rubric ? '已就绪' : '待配置') : hasQuickContent && activeState.rubric ? '已就绪' : '待填答案'}
           </Badge>
         </div>
       </button>
@@ -295,20 +408,98 @@ export function ZhixueRubricCard({
               <Textarea
                 value={refAnswer}
                 onChange={(e) => setRefAnswer(e.target.value)}
-                placeholder="粘贴参考答案与给分标准（例如：写出 F=ma 得 2 分；代入求得 a=2 m/s² 得 2 分；最终结果 10 N 得 2 分）…"
+                placeholder="粘贴参考答案文字，或直接 Ctrl/Cmd+V 粘贴（或拖入）答案截图自动识图拆点…"
                 className="min-h-[62px] text-xs"
               />
 
-              <div className="flex items-center justify-between gap-1.5">
-                <Button
-                  size="xs"
-                  variant="soft"
-                  disabled={breakingDown}
-                  onClick={() => void handleAiBreakdown()}
-                >
-                  <Sparkles className="w-3 h-3" />
-                  {breakingDown ? 'AI 拆点中…' : 'AI 一键拆得分点'}
-                </Button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/*"
+                multiple
+                className="hidden"
+                onChange={async (e) => {
+                  const files = Array.from(e.target.files || []);
+                  e.target.value = '';
+                  if (!files.length) return;
+                  const nextImgs = await filesToAppendedDataUrls(refImages, files, 4);
+                  setRefImages(nextImgs);
+                  await handleAiBreakdown(nextImgs);
+                }}
+              />
+
+              {refImages.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {refImages.map((url, idx) => (
+                      <div
+                        key={idx}
+                        className="relative group w-14 h-14 rounded-lg overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)] shrink-0"
+                      >
+                        <img
+                          src={url}
+                          alt={`参考答案图 ${idx + 1}`}
+                          onClick={() => setExpandImageIdx((cur) => (cur === idx ? null : idx))}
+                          title="点击放大/收起预览"
+                          className="w-full h-full object-cover cursor-pointer"
+                        />
+                        <button
+                          type="button"
+                          title="移除此图片"
+                          onClick={() => {
+                            setRefImages((prev) => prev.filter((_, i) => i !== idx));
+                            if (expandImageIdx === idx) setExpandImageIdx(null);
+                          }}
+                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer"
+                        >
+                          <X className="w-2.5 h-2.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  {expandImageIdx !== null && refImages[expandImageIdx] && (
+                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
+                      <img
+                        src={refImages[expandImageIdx]}
+                        alt="参考答案大图预览"
+                        onClick={() => setExpandImageIdx(null)}
+                        className="w-full max-h-48 object-contain cursor-pointer rounded"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-1 flex-wrap">
+                <div className="flex items-center gap-1 flex-wrap">
+                  <Button
+                    size="xs"
+                    variant="soft"
+                    disabled={breakingDown}
+                    onClick={() => void handlePasteClipboardButton()}
+                    title="直接读取系统剪贴板里的答案截图并自动 AI 识别拆点"
+                  >
+                    <ClipboardPaste className="w-3 h-3" /> 贴图拆点
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={breakingDown}
+                    onClick={() => fileInputRef.current?.click()}
+                    title="选择本地参考答案图片"
+                  >
+                    <ImagePlus className="w-3 h-3" /> 选图
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="soft"
+                    disabled={breakingDown}
+                    onClick={() => void handleAiBreakdown()}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    {breakingDown ? 'AI 识图拆点中…' : 'AI 拆得分点'}
+                  </Button>
+                </div>
                 <Button
                   size="xs"
                   variant="ghost"
@@ -324,7 +515,7 @@ export function ZhixueRubricCard({
                     ])
                   }
                 >
-                  <Plus className="w-3 h-3" /> 手动加得分点
+                  <Plus className="w-3 h-3" /> 手动加点
                 </Button>
               </div>
 

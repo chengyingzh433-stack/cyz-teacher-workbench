@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { breakdownReferenceAnswer, runBlindScanStage, runScoringStage } from '../shared/ai-engine';
 import { inferMapping } from '../shared/gradebook/recognize';
 import { parseGradeWorkbook } from '../shared/gradebook/workbook';
@@ -54,6 +54,44 @@ export function registerIpcHandlers(deps: {
         throw new Error('仅允许使用系统浏览器打开 HTTPS 安全链接');
       }
       await shell.openExternal(parsed.toString());
+    }),
+  );
+
+  ipcMain.handle(
+    'app:readClipboardImage',
+    wrap(async () => {
+      try {
+        const items = await clipboard.read();
+        for (const item of items) {
+          const imgMime = item.types.find((t) => /^image\//i.test(t));
+          if (!imgMime) continue;
+          const payload = await item.getType(imgMime);
+          if (payload instanceof Blob) {
+            const buf = Buffer.from(await payload.arrayBuffer());
+            if (!buf.length) continue;
+            const img = nativeImage.createFromBuffer(buf);
+            if (!img.isEmpty()) {
+              const size = img.getSize();
+              return { dataUrl: img.toDataURL(), width: size.width, height: size.height };
+            }
+            return {
+              dataUrl: `data:${imgMime};base64,${buf.toString('base64')}`,
+              width: 0,
+              height: 0,
+            };
+          }
+        }
+      } catch {
+        const legacyFn = (clipboard as unknown as { readImage?: () => Electron.NativeImage }).readImage;
+        if (typeof legacyFn === 'function') {
+          const img = legacyFn.call(clipboard);
+          if (img && !img.isEmpty()) {
+            const size = img.getSize();
+            return { dataUrl: img.toDataURL(), width: size.width, height: size.height };
+          }
+        }
+      }
+      return null;
     }),
   );
 
@@ -349,6 +387,7 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('zhixue:pickElement', wrap((role) => zhixue.pickElement(role)));
   ipcMain.handle('zhixue:cancelPickElement', wrap(() => zhixue.cancelPickElement()));
   ipcMain.handle('zhixue:applyScore', wrap((params) => zhixue.applyScore(params)));
+  ipcMain.handle('zhixue:diagnosePage', wrap(() => zhixue.diagnosePage()));
   ipcMain.handle('zhixue:markPaperBaseline', wrap((rect) => zhixue.markPaperBaseline(rect)));
   ipcMain.handle('zhixue:checkPaperChanged', wrap((rect) => zhixue.checkPaperChanged(rect)));
   ipcMain.handle('zhixue:fillScore', wrap((score, hint) => zhixue.fillScore(score, hint)));

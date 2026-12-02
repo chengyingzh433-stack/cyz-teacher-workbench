@@ -492,6 +492,10 @@ export interface ZhixueScoreOption {
   label: string;
   value: number | null;
   selector: string;
+  frameUrl?: string;
+  isFullMark?: boolean;
+  isZeroMark?: boolean;
+  isDelta?: boolean;
 }
 
 export interface ZhixueScoreInputInfo {
@@ -499,12 +503,14 @@ export interface ZhixueScoreInputInfo {
   label: string;
   placeholder: string;
   selector: string;
+  frameUrl?: string;
 }
 
 export interface ZhixueSubmitControl {
   id: string;
   label: string;
   selector: string;
+  frameUrl?: string;
 }
 
 export interface ZhixueCrawledControls {
@@ -515,6 +521,7 @@ export interface ZhixueCrawledControls {
   submitButton: ZhixueSubmitControl | null;
   inferredMax: number | null;
   inferredStep: number | null;
+  frameCount?: number;
   summary: string;
 }
 
@@ -522,7 +529,9 @@ export interface ZhixueSiteProfile {
   origin: string;
   roi: ZhixueRoiRect | null;
   scoreGroupSelector?: string;
+  scoreGroupFrameUrl?: string;
   submitSelector?: string;
+  submitFrameUrl?: string;
   autoDelaySec?: number;
   zoomMode?: 'fit' | 'manual';
   zoomFactor?: number;

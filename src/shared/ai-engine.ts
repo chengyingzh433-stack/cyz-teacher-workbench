@@ -564,13 +564,19 @@ export async function breakdownReferenceAnswer(
     throw new AppError('GRADING', '请先粘贴参考答案文字或上传参考答案图片，再点击 AI 拆解');
   }
   const sys =
-    '你是资深中学理科阅卷教研员。请把参考答案拆解为清晰、可独立判定、互不重叠的「得分点清单」。' +
+    '你是资深中学理科阅卷教研员。请把参考答案（无论是纯文字还是截图/手写照片）拆解为清晰、可独立判定、互不重叠的「得分点清单」。' +
     '严格输出纯 JSON（不要加多余解释），格式如下：\n' +
     '{"referenceAnswer":"整理后的完整参考答案","criteria":[{"unitLabel":"第 1 小题","unitMax":"6","description":"写出牛顿第二定律 F=ma（等价表达式亦可）","maxScore":"2","stepScore":"1","exclusiveGroup":""}]}\n' +
-    '要求：1) 每个得分点对应明确步骤/公式/结论；2) 同题若含多小题请分别用 unitLabel 区分，且同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；3) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1。';
+    '要求：\n' +
+    '1) 若附带参考答案图片，必须先完整、准确识别图片中的全部公式、物理符号、单位、数值计算过程及分值标注（如“（2分）”“……1分”“① 2分”），逐条整理写入 referenceAnswer，绝不遗漏图片中的关键步骤；\n' +
+    '2) 每个得分点对应明确步骤/公式/结论，优先严格遵循原答案截图中的分段给分标注；\n' +
+    '3) 同题若含多小题请分别用 unitLabel 区分，且同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；\n' +
+    '4) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1。';
   const userText = [
     params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
-    params.referenceAnswer.trim() ? `【参考答案】\n${params.referenceAnswer.trim()}` : '【参考答案】请识别参考答案图片并整理文字。',
+    params.referenceAnswer.trim()
+      ? `【参考答案文字】\n${params.referenceAnswer.trim()}`
+      : '【参考答案】请仔细识别下方参考答案图片中的完整文字、公式与给分标注，整理输出 referenceAnswer 并拆解为得分点清单。',
     params.totalScoreHint ? `【参考总分提示】${params.totalScoreHint} 分` : '',
   ]
     .filter(Boolean)
@@ -583,14 +589,45 @@ export async function breakdownReferenceAnswer(
       ]
     : userText;
 
-  const raw = await gateway.chatCompletion(
-    hasImages ? 'vision' : 'judge',
-    [
-      { role: 'system', content: sys },
-      { role: 'user', content: userContent },
-    ],
-    { signal, maxTokens: 2048, temperature: 0.1 },
-  );
+  let raw: string;
+  try {
+    raw = await gateway.chatCompletion(
+      hasImages ? 'vision' : 'judge',
+      [
+        { role: 'system', content: sys },
+        { role: 'user', content: userContent },
+      ],
+      { signal, maxTokens: 2048, temperature: 0.1 },
+    );
+  } catch (err) {
+    if ((err as Error).name === 'AbortError' || !hasImages) throw err;
+    // Fallback: if configured primary/vision model is text-only or failed, extract text via auxiliary OCR then use judge
+    const ocrTexts = (
+      await Promise.all(
+        params.referenceImages.slice(0, 4).map(async (url) => {
+          try {
+            return await gateway.runOcr(url, signal);
+          } catch (ocrErr) {
+            if ((ocrErr as Error).name === 'AbortError') throw ocrErr;
+            return null;
+          }
+        }),
+      )
+    ).filter((t): t is string => Boolean(t && t.trim()));
+    if (!ocrTexts.length) throw err;
+    const ocrUserText = [
+      userText,
+      `【由辅助 OCR 识别出的参考答案图片文字与公式】\n${ocrTexts.join('\n\n')}`,
+    ].join('\n\n');
+    raw = await gateway.chatCompletion(
+      'judge',
+      [
+        { role: 'system', content: sys },
+        { role: 'user', content: ocrUserText },
+      ],
+      { signal, maxTokens: 2048, temperature: 0.1 },
+    );
+  }
   const parsed = extractJsonObject<{ referenceAnswer?: unknown; criteria?: unknown[] }>(raw);
   const rows = Array.isArray(parsed.criteria) ? parsed.criteria : [];
   if (!rows.length) throw new AppError('AI_FORMAT', 'AI 未能拆出有效得分点，请补充参考答案后重试');

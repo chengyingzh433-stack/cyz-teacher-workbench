@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Camera,
   CheckCircle2,
+  Copy,
   CornerDownLeft,
   Crop,
   Crosshair,
@@ -128,6 +129,7 @@ export function ZhixueCompanion({
   const [pickingRoi, setPickingRoi] = useState(false);
   const [pickingRole, setPickingRole] = useState<'score-group' | 'submit' | null>(null);
   const [crawling, setCrawling] = useState(false);
+  const [diagnosing, setDiagnosing] = useState(false);
   const [controls, setControls] = useState<ZhixueCrawledControls | null>(null);
 
   // Grading mode & automation controls
@@ -166,6 +168,7 @@ export function ZhixueCompanion({
   const semiPreselectRef = useRef(semiPreselect);
   const profileRef = useRef(profile);
   const activeRubricRef = useRef(activeRubric);
+  const controlsRef = useRef(controls);
   const overlayBlockedRef = useRef(overlayBlocked);
 
   modeRef.current = mode;
@@ -174,6 +177,7 @@ export function ZhixueCompanion({
   semiPreselectRef.current = semiPreselect;
   profileRef.current = profile;
   activeRubricRef.current = activeRubric;
+  controlsRef.current = controls;
   overlayBlockedRef.current = overlayBlocked;
 
   const stopLoop = useCallback(
@@ -415,13 +419,17 @@ export function ZhixueCompanion({
 
   async function handleCrawlControls(overrideHints?: {
     scoreGroupSelector?: string;
+    scoreGroupFrameUrl?: string;
     submitSelector?: string;
+    submitFrameUrl?: string;
   }) {
     setCrawling(true);
     try {
       const res = await window.workbenchApi.zhixue.crawlControls({
         scoreGroupSelector: overrideHints?.scoreGroupSelector ?? profileRef.current.scoreGroupSelector,
+        scoreGroupFrameUrl: overrideHints?.scoreGroupFrameUrl ?? profileRef.current.scoreGroupFrameUrl,
         submitSelector: overrideHints?.submitSelector ?? profileRef.current.submitSelector,
+        submitFrameUrl: overrideHints?.submitFrameUrl ?? profileRef.current.submitFrameUrl,
       });
       setControls(res);
       onNotify(res.summary, res.scoreOptions.length || res.scoreInputs.length ? 'ok' : 'err');
@@ -431,6 +439,19 @@ export function ZhixueCompanion({
       return null;
     } finally {
       setCrawling(false);
+    }
+  }
+
+  async function handleDiagnosePage() {
+    setDiagnosing(true);
+    try {
+      const report = await window.workbenchApi.zhixue.diagnosePage();
+      await navigator.clipboard.writeText(report);
+      onNotify('已复制页面控件结构诊断（不含图片/学生信息），可粘贴反馈精准适配');
+    } catch (e) {
+      onNotify((e as Error).message || '复制诊断失败', 'err');
+    } finally {
+      setDiagnosing(false);
     }
   }
 
@@ -447,8 +468,8 @@ export function ZhixueCompanion({
       if (picked) {
         const patch =
           role === 'score-group'
-            ? { url: viewState.url, scoreGroupSelector: picked.selector }
-            : { url: viewState.url, submitSelector: picked.selector };
+            ? { url: viewState.url, scoreGroupSelector: picked.selector, scoreGroupFrameUrl: picked.frameUrl }
+            : { url: viewState.url, submitSelector: picked.selector, submitFrameUrl: picked.frameUrl };
         const saved = await window.workbenchApi.zhixue.saveSiteProfile(patch);
         setProfile(saved);
         onNotify(
@@ -458,7 +479,9 @@ export function ZhixueCompanion({
         );
         await handleCrawlControls({
           scoreGroupSelector: saved.scoreGroupSelector,
+          scoreGroupFrameUrl: saved.scoreGroupFrameUrl,
           submitSelector: saved.submitSelector,
+          submitFrameUrl: saved.submitFrameUrl,
         });
       }
     } catch (e) {
@@ -529,15 +552,24 @@ export function ZhixueCompanion({
     }
   }
 
-  async function applyScoreToPage(opts: { scoreText: string; optionId?: string; autoSubmit: boolean }) {
+  async function applyScoreToPage(opts: {
+    scoreText: string;
+    optionId?: string;
+    frameUrl?: string;
+    autoSubmit: boolean;
+  }) {
     const text = opts.scoreText.trim();
     if (!text && !opts.optionId) return null;
     const res = await window.workbenchApi.zhixue.applyScore({
       scoreText: text,
       optionId: opts.optionId,
+      frameUrl: opts.frameUrl,
       autoSubmit: opts.autoSubmit,
       scoreGroupSelector: profileRef.current.scoreGroupSelector,
+      scoreGroupFrameUrl: profileRef.current.scoreGroupFrameUrl,
       submitSelector: profileRef.current.submitSelector,
+      submitFrameUrl: profileRef.current.submitFrameUrl,
+      inferredMax: controlsRef.current?.inferredMax ?? null,
     });
     if (res.ok && res.submitted) {
       setGradedCount((c) => c + 1);
@@ -585,7 +617,10 @@ export function ZhixueCompanion({
               scoreText: suggested,
               autoSubmit: false,
               scoreGroupSelector: profileRef.current.scoreGroupSelector,
+              scoreGroupFrameUrl: profileRef.current.scoreGroupFrameUrl,
               submitSelector: profileRef.current.submitSelector,
+              submitFrameUrl: profileRef.current.submitFrameUrl,
+              inferredMax: controlsRef.current?.inferredMax ?? null,
             });
           } else if (res.confidence.redlines.length > 0) {
             playGentleAlert();
@@ -634,7 +669,10 @@ export function ZhixueCompanion({
           scoreText: suggested,
           autoSubmit: true,
           scoreGroupSelector: profileRef.current.scoreGroupSelector,
+          scoreGroupFrameUrl: profileRef.current.scoreGroupFrameUrl,
           submitSelector: profileRef.current.submitSelector,
+          submitFrameUrl: profileRef.current.submitFrameUrl,
+          inferredMax: controlsRef.current?.inferredMax ?? null,
         });
         if (!applied.ok || !applied.submitted) {
           playGentleAlert();
@@ -1180,7 +1218,18 @@ export function ZhixueCompanion({
             {/* Crawled Webpage Score Options Panel */}
             <div className="p-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold">网页得分选项</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold shrink-0">网页得分选项</span>
+                  <button
+                    type="button"
+                    disabled={crawling || overlayBlocked}
+                    title="重新探测当前页面得分控件"
+                    onClick={() => void handleCrawlControls()}
+                    className="p-0.5 rounded text-[var(--ink-muted)] hover:text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer disabled:opacity-40"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${crawling ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
                 <span className="text-[11px] text-[var(--ink-muted)] truncate">
                   {controls?.submitButton
                     ? `提交键：「${controls.submitButton.label}」`
@@ -1205,6 +1254,7 @@ export function ZhixueCompanion({
                           void applyScoreToPage({
                             scoreText: opt.value !== null ? String(opt.value) : opt.label,
                             optionId: opt.id,
+                            frameUrl: opt.frameUrl,
                             autoSubmit: false,
                           });
                         }}
@@ -1219,9 +1269,71 @@ export function ZhixueCompanion({
                     );
                   })}
                 </div>
+              ) : controls && controls.scoreInputs.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] text-[var(--ok)] font-medium">
+                    已定位打分输入框（{controls.scoreInputs[0].label}），点下方分值即可快速填入左侧：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(() => {
+                      const totalU =
+                        activeRubric.rubric?.criteria.reduce((s, c) => s + c.maxUnits, 0) || 600;
+                      const rawSteps =
+                        activeRubric.rubric?.criteria.map((c) => c.stepUnits).filter((u) => u > 0) || [];
+                      const baseStep = rawSteps.length ? Math.min(...rawSteps) : 100;
+                      const stepU =
+                        totalU / baseStep <= 16
+                          ? baseStep
+                          : totalU / 100 <= 16
+                            ? 100
+                            : Math.max(100, Math.ceil(totalU / 12 / 100) * 100);
+                      const vals: string[] = [];
+                      for (let u = 0; u <= totalU; u += stepU) vals.push(formatScore(u));
+                      if (vals[vals.length - 1] !== formatScore(totalU)) vals.push(formatScore(totalU));
+                      return vals.map((s) => {
+                        const isAiPick = aiSuggestedNum !== null && s === formatScore(Math.round(aiSuggestedNum * 100));
+                        return (
+                          <button
+                            key={s}
+                            type="button"
+                            disabled={overlayBlocked}
+                            onClick={() => {
+                              setManualScore(s);
+                              void applyScoreToPage({
+                                scoreText: s,
+                                frameUrl: controls.scoreInputs[0]?.frameUrl,
+                                autoSubmit: false,
+                              });
+                            }}
+                            className={`min-w-[34px] h-7 px-2 rounded-lg text-xs font-semibold tabular-nums border cursor-pointer transition-all ${
+                              isAiPick
+                                ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-[var(--accent)] ring-2 ring-[var(--accent)]/30'
+                                : 'bg-[var(--bg-surface)] text-[var(--ink-primary)] border-[var(--border-strong)] hover:border-[var(--accent)] hover:text-[var(--accent)]'
+                            }`}
+                          >
+                            {s}
+                          </button>
+                        );
+                      });
+                    })()}
+                  </div>
+                </div>
               ) : (
-                <div className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed flex items-center justify-between gap-2">
-                  <span>进入阅卷页后点击「自动爬取得分选项」，即可在此同步点击网页分值按钮。</span>
+                <div className="text-[11.5px] text-[var(--ink-muted)] leading-relaxed flex flex-col gap-1.5">
+                  <span>
+                    进入具体阅卷页后点击「自动爬取得分选项」；若未识别，可用上方「拾取得分区」直接点选网页里的分值按钮组或打分输入框。
+                  </span>
+                  <div className="flex items-center justify-end">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={diagnosing || overlayBlocked}
+                      onClick={() => void handleDiagnosePage()}
+                    >
+                      <Copy className="w-3 h-3" />
+                      {diagnosing ? '生成诊断中…' : '复制页面结构诊断'}
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
