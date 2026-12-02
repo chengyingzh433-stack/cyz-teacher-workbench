@@ -6,6 +6,7 @@ import {
 } from '../src/main/zhixue-crawl-utils';
 import {
   breakdownReferenceAnswer,
+  extractJsonObject,
   type AiGateway,
 } from '../src/shared/ai-engine';
 
@@ -164,4 +165,77 @@ test('参考答案图片拆点：支持纯图片视觉识图，并在纯文本�
   assert.deepEqual(fallbackRoles, ['vision', 'judge']);
   assert.equal(fallbackOut.criteria.length, 2);
   assert.ok(fallbackOut.referenceAnswer.includes('F = ma'));
+
+  // Case 3: Vision returns plain Markdown/Chinese text (no JSON) -> auto-recovered by 2nd-pass judge
+  const calls3: string[] = [];
+  const plainTextRecovered = await breakdownReferenceAnswer(
+    {
+      async chatCompletion(role) {
+        calls3.push(role);
+        if (role === 'vision') {
+          return '参考答案识别结果：\n1. 写出动能定理 \\frac{1}{2}mv^2 = mgh（2分）\n2. 解得 v = 4 m/s（2分）';
+        }
+        return JSON.stringify({
+          reference_answer: '1. 写出动能定理 1/2 mv^2 = mgh（2分）；2. 解得 v = 4 m/s（2分）',
+          points: [
+            { unit_label: '第1问', unit_max: '4', desc: '写出动能定理表达式', score: '2', step_score: '1' },
+            { unit_label: '第1问', unit_max: '4', desc: '解得 v = 4 m/s', score: '2', step_score: '1' },
+          ],
+        });
+      },
+      async runOcr() {
+        return null;
+      },
+    },
+    {
+      prompt: '求物块速度',
+      referenceAnswer: '',
+      referenceImages: ['data:image/png;base64,iVBORw0KGgo='],
+    },
+  );
+  assert.deepEqual(calls3, ['vision', 'judge']);
+  assert.equal(plainTextRecovered.criteria.length, 2);
+  assert.ok(plainTextRecovered.referenceAnswer.includes('动能定理'));
+  assert.equal(plainTextRecovered.criteria[0].description, '写出动能定理表达式');
+
+  // Case 4: Top-level JSON array alias format accepted cleanly
+  const topArrayOut = extractJsonObject<unknown[]>(
+    '<think>先列出得分点</think>\n```json\n[{"description":"列牛顿第二定律 F=ma","maxScore":"2","stepScore":"1"}]\n```',
+  );
+  assert.equal(Array.isArray(topArrayOut), true);
+  assert.equal(topArrayOut.length, 1);
+
+  const arrayBreakdown = await breakdownReferenceAnswer(
+    {
+      async chatCompletion() {
+        return '<think>推理步骤</think>\n[{"desc":"列牛顿第二定律 F=ma","maxScore":"2","stepScore":"1"}]';
+      },
+      async runOcr() {
+        return null;
+      },
+    },
+    { prompt: '', referenceAnswer: 'F=ma', referenceImages: [] },
+  );
+  assert.equal(arrayBreakdown.criteria.length, 1);
+  assert.equal(arrayBreakdown.criteria[0].description, '列牛顿第二定律 F=ma');
+
+  // Case 5: Image refusal message when OCR is off throws actionable AI_CONFIG error
+  await assert.rejects(
+    () =>
+      breakdownReferenceAnswer(
+        {
+          async chatCompletion() {
+            return '抱歉，我是纯文本模型，无法查看图片内容，请提供文字版答案。';
+          },
+          async runOcr() {
+            return null;
+          },
+        },
+        { prompt: '', referenceAnswer: '', referenceImages: ['data:image/png;base64,iVBORw0KGgo='] },
+      ),
+    (err: Error) => {
+      assert.ok(err.message.includes('无法查看图片'));
+      return true;
+    },
+  );
 });

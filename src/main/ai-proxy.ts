@@ -1,6 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { AppError, type AiChatMessage, type RemoteModelInfo } from '../shared/types';
-import type { AiGateway } from '../shared/ai-engine';
+import type { AiDiagnosticEntry, AiGateway } from '../shared/ai-engine';
 import { formatScore } from '../shared/score-policy';
 import { analyzeExamColumn, cellStatusLabels } from '../shared/gradebook/analysis';
 import {
@@ -22,11 +24,34 @@ const HTTP_HINTS: Record<number, string> = {
   429: '触发限流，请稍后再试',
 };
 
+const MAX_DIAGNOSTIC_LOG_BYTES = 256 * 1024;
+const TRIM_DIAGNOSTIC_LOG_BYTES = 128 * 1024;
+
+export function sanitizeDiagnosticPreview(text: string, maxLen = 500): string {
+  const cleaned = String(text || '')
+    .replace(/data:image\/[^;\s"'`]+;base64,[A-Za-z0-9+/=]+/gi, '[IMAGE_BASE64_OMITTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, '[REDACTED]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen)}…`;
+}
+
+function safeEndpointLabel(endpoint: string): string {
+  try {
+    const u = new URL(endpoint);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return endpoint.split('?')[0] || '';
+  }
+}
+
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   if (!response.ok) {
     let detail = '';
     try {
-      detail = (await response.text()).slice(0, 200);
+      detail = sanitizeDiagnosticPreview(await response.text(), 240);
     } catch {
       // ignore
     }
@@ -40,20 +65,153 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   return new TextDecoder('utf-8').decode(buf);
 }
 
-function extractChatText(value: unknown): string {
-  const obj = value as { choices?: Array<{ message?: { content?: unknown } }> };
-  const content = obj?.choices?.[0]?.message?.content;
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content
-      .map((part) =>
-        part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
-          ? (part as { text: string }).text
-          : '',
-      )
-      .join('');
+interface ExtractedChatResponse {
+  content: string;
+  reasoning: string;
+  finishReason: string | null;
+  usage?: unknown;
+}
+
+function extractPartsText(parts: unknown[], kind: 'text' | 'reasoning'): string {
+  return parts
+    .map((part) => {
+      if (!part || typeof part !== 'object') return '';
+      const p = part as Record<string, unknown>;
+      const t = typeof p.type === 'string' ? p.type.toLowerCase() : '';
+      const isReasoning = t === 'thinking' || t === 'reasoning';
+      if (kind === 'reasoning') {
+        if (!isReasoning) return '';
+        return typeof p.thinking === 'string'
+          ? p.thinking
+          : typeof p.reasoning === 'string'
+            ? p.reasoning
+            : typeof p.text === 'string'
+              ? p.text
+              : '';
+      }
+      if (isReasoning) return '';
+      return typeof p.text === 'string' ? p.text : typeof p.content === 'string' ? p.content : '';
+    })
+    .join('');
+}
+
+function formatUpstreamEnvelopeError(errObj: unknown): string {
+  if (typeof errObj === 'string') return sanitizeDiagnosticPreview(errObj, 240);
+  if (errObj && typeof errObj === 'object') {
+    const e = errObj as Record<string, unknown>;
+    const msg = typeof e.message === 'string' ? e.message : '';
+    const code = e.code !== undefined ? `[${String(e.code)}] ` : '';
+    const combined = `${code}${msg}`.trim();
+    if (combined) return sanitizeDiagnosticPreview(combined, 240);
   }
-  throw new AppError('AI_FORMAT', '模型未返回有效文本内容');
+  return '上游模型接口返回错误';
+}
+
+export function extractChatResponse(raw: string): ExtractedChatResponse {
+  const trimmed = String(raw || '').replace(/^\uFEFF/, '').trim();
+  if (!trimmed) {
+    throw new AppError('AI_FORMAT', '模型返回内容为空');
+  }
+  if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+    throw new AppError('AI_FORMAT', '接口返回了 HTML 网页而非模型 JSON，请检查 AI Base URL 地址是否正确');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    if (/^data:/m.test(trimmed)) {
+      let content = '';
+      let reasoning = '';
+      let finishReason: string | null = null;
+      let usage: unknown;
+      let parsedChunks = 0;
+
+      for (const line of trimmed.split(/\r?\n/)) {
+        const t = line.trim();
+        if (!t.startsWith('data:')) continue;
+        const payload = t.slice(5).trim();
+        if (!payload || payload === '[DONE]') continue;
+        let chunk: Record<string, unknown>;
+        try {
+          chunk = JSON.parse(payload) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        parsedChunks++;
+        if (chunk.error) {
+          throw new AppError('AI_HTTP', `模型服务返回错误：${formatUpstreamEnvelopeError(chunk.error)}`);
+        }
+        const choices = Array.isArray(chunk.choices) ? (chunk.choices as Array<Record<string, unknown>>) : [];
+        const c0 = choices[0];
+        const delta = (c0?.delta || c0?.message) as Record<string, unknown> | undefined;
+        if (delta) {
+          if (typeof delta.content === 'string') content += delta.content;
+          else if (Array.isArray(delta.content)) {
+            content += extractPartsText(delta.content, 'text');
+            reasoning += extractPartsText(delta.content, 'reasoning');
+          }
+          if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
+          else if (typeof delta.reasoning === 'string') reasoning += delta.reasoning;
+        }
+        if (typeof c0?.finish_reason === 'string') finishReason = c0.finish_reason;
+        if (chunk.usage !== undefined) usage = chunk.usage;
+      }
+
+      if (parsedChunks > 0) {
+        return { content, reasoning, finishReason, usage };
+      }
+    }
+    throw new AppError('AI_FORMAT', '模型返回内容不是合法 JSON');
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  if (obj && obj.error) {
+    throw new AppError('AI_HTTP', `模型服务返回错误：${formatUpstreamEnvelopeError(obj.error)}`);
+  }
+
+  const choices = Array.isArray(obj?.choices) ? (obj.choices as Array<Record<string, unknown>>) : [];
+  const choice = choices[0];
+  const message = choice?.message as Record<string, unknown> | undefined;
+
+  let content = '';
+  let reasoning = '';
+  let recognizedEnvelope = false;
+
+  if (message) {
+    recognizedEnvelope = true;
+    if (typeof message.content === 'string') {
+      content = message.content;
+    } else if (Array.isArray(message.content)) {
+      content = extractPartsText(message.content, 'text');
+      reasoning += extractPartsText(message.content, 'reasoning');
+    }
+    if (typeof message.reasoning_content === 'string') reasoning += message.reasoning_content;
+    else if (typeof message.reasoning === 'string') reasoning += message.reasoning;
+  } else if (typeof choice?.text === 'string') {
+    recognizedEnvelope = true;
+    content = choice.text;
+  } else if (typeof obj?.output_text === 'string') {
+    recognizedEnvelope = true;
+    content = obj.output_text;
+  } else if (Array.isArray(obj?.content)) {
+    recognizedEnvelope = true;
+    content = extractPartsText(obj.content, 'text');
+    reasoning += extractPartsText(obj.content, 'reasoning');
+  }
+
+  if (!recognizedEnvelope) {
+    throw new AppError('AI_FORMAT', '模型未返回有效文本内容');
+  }
+
+  const finishReason =
+    typeof choice?.finish_reason === 'string'
+      ? choice.finish_reason
+      : typeof obj?.stop_reason === 'string'
+        ? obj.stop_reason
+        : null;
+
+  return { content, reasoning, finishReason, usage: obj?.usage };
 }
 
 function extractOcrText(raw: string): string {
@@ -89,7 +247,65 @@ function extractOcrText(raw: string): string {
 }
 
 export class MainAiProxy implements AiGateway {
-  constructor(private keychain: AiKeychainStore) {}
+  private logPath: string | null;
+
+  constructor(
+    private keychain: AiKeychainStore,
+    userDataDir?: string,
+  ) {
+    this.logPath = userDataDir ? path.join(userDataDir, 'logs', 'ai-diagnostics.log') : null;
+  }
+
+  getDiagnosticLogPath(): string | null {
+    return this.logPath;
+  }
+
+  logDiagnostic(entry: AiDiagnosticEntry): void {
+    if (!this.logPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
+      const record: Record<string, unknown> = {
+        ts: new Date().toISOString(),
+        ...entry,
+      };
+      if (typeof entry.error === 'string') {
+        record.error = sanitizeDiagnosticPreview(entry.error, 400);
+      }
+      if (typeof entry.rawPreview === 'string') {
+        record.rawPreview = sanitizeDiagnosticPreview(entry.rawPreview, 500);
+      }
+      if (typeof entry.endpoint === 'string') {
+        record.endpoint = safeEndpointLabel(entry.endpoint);
+      }
+      fs.appendFileSync(this.logPath, `${JSON.stringify(record)}\n`, 'utf8');
+
+      const st = fs.statSync(this.logPath);
+      if (st.size > MAX_DIAGNOSTIC_LOG_BYTES) {
+        const buf = fs.readFileSync(this.logPath);
+        const startOffset = Math.max(0, buf.length - TRIM_DIAGNOSTIC_LOG_BYTES);
+        const newlineIdx = buf.indexOf(0x0a, startOffset);
+        const sliced = newlineIdx >= 0 && newlineIdx + 1 < buf.length ? buf.subarray(newlineIdx + 1) : buf.subarray(startOffset);
+        fs.writeFileSync(this.logPath, sliced);
+      }
+    } catch {
+      // Never let diagnostics break AI execution
+    }
+  }
+
+  getRecentDiagnosticLogs(maxLines = 40): { path: string | null; entries: string[] } {
+    if (!this.logPath || !fs.existsSync(this.logPath)) {
+      return { path: this.logPath, entries: [] };
+    }
+    try {
+      const lines = fs
+        .readFileSync(this.logPath, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim().length > 0);
+      return { path: this.logPath, entries: lines.slice(-Math.max(1, maxLines)) };
+    } catch {
+      return { path: this.logPath, entries: [] };
+    }
+  }
 
   async listModels(params: {
     url: string;
@@ -156,28 +372,112 @@ export class MainAiProxy implements AiGateway {
     opts: { signal?: AbortSignal; maxTokens?: number; temperature?: number } = {},
   ): Promise<string> {
     const resolved = this.keychain.resolveChatRole(role);
+    const maxTokens = opts.maxTokens ?? 2048;
+    const hasImages = JSON.stringify(messages).includes('image_url');
+    const endpoint = safeEndpointLabel(resolved.endpoint);
+    const startedAt = Date.now();
+
     const payload = JSON.stringify({
       model: resolved.model,
       messages,
       stream: false,
-      max_tokens: opts.maxTokens ?? 2048,
+      max_tokens: maxTokens,
       temperature: opts.temperature ?? 0.2,
     });
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (resolved.key) headers.Authorization = `Bearer ${resolved.key}`;
-    const response = await fetch(resolved.endpoint, {
-      method: 'POST',
-      headers,
-      body: payload,
-      signal: opts.signal,
-    });
-    const raw = await readBoundedText(response, 2 * 1024 * 1024);
+
+    let raw = '';
     try {
-      return extractChatText(JSON.parse(raw));
-    } catch (e) {
-      if (e instanceof AppError) throw e;
-      throw new AppError('AI_FORMAT', '模型返回内容不是合法 JSON');
+      const response = await fetch(resolved.endpoint, {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: opts.signal,
+      });
+      raw = await readBoundedText(response, 2 * 1024 * 1024);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        const msg = (err as Error).message || String(err);
+        const statusMatch = msg.match(/HTTP (\d{3})/);
+        this.logDiagnostic({
+          event: 'chat_http_error',
+          role,
+          model: resolved.model,
+          endpoint,
+          status: statusMatch ? Number(statusMatch[1]) : undefined,
+          durationMs: Date.now() - startedAt,
+          hasImages,
+          maxTokens,
+          error: msg,
+        });
+      }
+      throw err;
     }
+
+    let extracted: ExtractedChatResponse;
+    try {
+      extracted = extractChatResponse(raw);
+    } catch (err) {
+      this.logDiagnostic({
+        event: 'chat_invalid_envelope',
+        role,
+        model: resolved.model,
+        endpoint,
+        status: 200,
+        durationMs: Date.now() - startedAt,
+        hasImages,
+        maxTokens,
+        error: (err as Error).message,
+        rawPreview: raw.slice(0, 800),
+      });
+      throw err;
+    }
+
+    const { content, reasoning, finishReason } = extracted;
+    if (!content.trim()) {
+      this.logDiagnostic({
+        event: 'chat_empty',
+        role,
+        model: resolved.model,
+        endpoint,
+        status: 200,
+        durationMs: Date.now() - startedAt,
+        finishReason,
+        hasImages,
+        maxTokens,
+        contentLen: 0,
+        reasoningLen: reasoning.length,
+        rawPreview: (reasoning || raw).slice(0, 800),
+      });
+      if (reasoning.trim()) {
+        throw new AppError(
+          'AI_FORMAT',
+          finishReason === 'length'
+            ? '模型深度思考耗尽了输出上限（finish_reason=length），正文字段为空；建议在设置中切换非深度思考模型或减少单次图片内容后重试'
+            : '模型仅返回了思考过程而正文为空；建议在设置中切换非深度思考模型或查看 AI 诊断日志',
+        );
+      }
+      if (finishReason === 'content_filter') {
+        throw new AppError('AI_FORMAT', '模型触发内容安全过滤，返回内容为空');
+      }
+      throw new AppError('AI_FORMAT', '模型返回了空内容，请检查模型配置或在「设置 → AI 模型」中查看 AI 诊断日志');
+    }
+
+    this.logDiagnostic({
+      event: 'chat_ok',
+      role,
+      model: resolved.model,
+      endpoint,
+      status: 200,
+      durationMs: Date.now() - startedAt,
+      finishReason,
+      hasImages,
+      maxTokens,
+      contentLen: content.length,
+      reasoningLen: reasoning.length,
+    });
+    return content;
   }
 
   async runOcr(imageDataUrl: string, signal?: AbortSignal): Promise<string | null> {
@@ -190,47 +490,82 @@ export class MainAiProxy implements AiGateway {
       }
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (o.key) headers.Authorization = `Bearer ${o.key}`;
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        signal,
-        body: JSON.stringify({
-          model: o.model,
-          stream: false,
-          max_tokens: 2048,
-          temperature: 0,
-          messages: [
-            {
-              role: 'system',
-              content:
-                '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
-            },
-            {
-              role: 'user',
-              content: [
-                { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
-                { type: 'image_url', image_url: { url: imageDataUrl } },
-              ],
-            },
-          ],
-        }),
-      });
-      const raw = await readBoundedText(response, 2 * 1024 * 1024);
-      return extractChatText(JSON.parse(raw)).trim();
+      const startedAt = Date.now();
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          signal,
+          body: JSON.stringify({
+            model: o.model,
+            stream: false,
+            max_tokens: 2048,
+            temperature: 0,
+            messages: [
+              {
+                role: 'system',
+                content:
+                  '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
+              },
+              {
+                role: 'user',
+                content: [
+                  { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
+                  { type: 'image_url', image_url: { url: imageDataUrl } },
+                ],
+              },
+            ],
+          }),
+        });
+        const raw = await readBoundedText(response, 2 * 1024 * 1024);
+        const extracted = extractChatResponse(raw);
+        if (!extracted.content.trim()) {
+          throw new AppError('AI_FORMAT', '辅助 OCR 模型返回内容为空');
+        }
+        return extracted.content.trim();
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          this.logDiagnostic({
+            event: 'ocr_error',
+            role: 'ocr',
+            model: o.model,
+            endpoint: safeEndpointLabel(endpoint),
+            durationMs: Date.now() - startedAt,
+            hasImages: true,
+            error: (err as Error).message,
+          });
+        }
+        throw err;
+      }
     }
 
     const endpoint = validateApiBaseUrl(o.url, 'OCR 接口地址').toString();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (o.key) headers.Authorization = `Bearer ${o.key}`;
     const rawBase64 = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      signal,
-      body: JSON.stringify({ image: imageDataUrl, image_base64: rawBase64 }),
-    });
-    const raw = await readBoundedText(response, 2 * 1024 * 1024);
-    return extractOcrText(raw);
+    const startedAt = Date.now();
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify({ image: imageDataUrl, image_base64: rawBase64 }),
+      });
+      const raw = await readBoundedText(response, 2 * 1024 * 1024);
+      return extractOcrText(raw);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        this.logDiagnostic({
+          event: 'ocr_error',
+          role: 'ocr',
+          endpoint: safeEndpointLabel(endpoint),
+          durationMs: Date.now() - startedAt,
+          hasImages: true,
+          error: (err as Error).message,
+        });
+      }
+      throw err;
+    }
   }
 
   /** Privacy-transparent read-only exam analytics AI tutor. */

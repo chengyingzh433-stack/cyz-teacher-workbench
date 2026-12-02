@@ -166,7 +166,7 @@ if (!gotLock) {
     }
 
     const keychain = new AiKeychainStore(userData, safeStorage);
-    const aiProxy = new MainAiProxy(keychain);
+    const aiProxy = new MainAiProxy(keychain, userData);
     zhixue = new ZhixueCompanionManager(
       () => mainWindow,
       (state) => {

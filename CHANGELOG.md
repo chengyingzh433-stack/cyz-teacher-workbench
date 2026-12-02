@@ -4,6 +4,20 @@
 
 ---
 
+## 1.4.4 AI 拆点 JSON 容错增强、深度思考模型兼容与本地 AI 诊断日志 · 2026-12-03
+
+全面解决参考答案「AI 一键拆得分点」在真实理科公式、深度思考（Thinking/Reasoning）模型与代理网关场景下的 `模型未返回有效的 JSON 结构` 问题，并补齐本地脱敏 AI 诊断日志：
+
+- **JSON 容错提取与理科 LaTeX 自动修复**（[ai-engine.ts](src/shared/ai-engine.ts)）：
+  - 重写 `extractJsonObject()` 与新增 `repairJsonText()`：自动剥离 `<think>...</think>` / `<thought>` / `<reasoning>` 思考链标签、优先提取末尾 ```` ```json ```` 代码块并用引号感知括号平衡扫描剔除正文前 `{1}` / `{2}` 公式干扰；自动修复 JSON 字符串内未双转义的理科 LaTeX 反斜杠（如 `\frac`、`\Delta`、`\sqrt`、`\times`、`\theta`、`\beta`、`\right`、`\nabla`、`\(F=ma\)`）、字面换行符与尾随逗号。
+  - 将参考答案拆点（及盲扫/判分）`max_tokens` 提升至 `4096` / `3072`，降低长公式与思考模型被截断概率；支持 `points` / `scoringPoints` / 顶层数组等多键名兼容。
+  - 若首轮视觉模型输出可读纯文本/Markdown 步骤而非 JSON，自动触发 1 次轻量文字推理（`judge`）结构化转为得分点 JSON；若模型返回“无法查看图片”且开启了辅助 OCR，自动走 OCR 兜底或给出明确配置提示。
+- **深度思考模型空正文诊断、流式/网关兼容与本地脱敏日志**（[ai-proxy.ts](src/main/ai-proxy.ts)、[ipc-handlers.ts](src/main/ipc-handlers.ts)、[AiSettingsTab.tsx](src/renderer/components/AiSettingsTab.tsx)）：
+  - 在 `MainAiProxy` 中识别 `reasoning_content` / `finish_reason=length` 空正文耗尽场景、HTTP 200 `{ error }` 包络、HTML 网页误配提示及偶发 SSE 流式分片，并在报错中附带原始内容预览。
+  - 新增本地轮转 AI 诊断日志 `logs/ai-diagnostics.log`（严格脱敏，绝不记录 API Key 与图片 Base64 原图），在「设置 → AI 模型与系统钥匙串」顶部新增「查看诊断日志」一键定位按钮。
+
+---
+
 ## 1.4.3 网阅自动爬取跨框架重构与参考答案贴图自动识图拆点 · 2026-12-03
 
 全面重铸「智学网伴侣」得分控件自动探测引擎，并为阅卷细则/参考答案补充剪贴板与拖图自动识图拆点能力：

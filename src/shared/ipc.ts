@@ -336,6 +336,8 @@ export interface WorkbenchApi {
       baseContent?: string;
       customPrompt?: string;
     }) => Promise<{ content: string }>;
+    getDiagnosticLogs: () => Promise<{ path: string | null; entries: string[] }>;
+    openDiagnosticLog: () => Promise<{ path: string }>;
   };
 
   // Homeroom Workbench (带班工作台)

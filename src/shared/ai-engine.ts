@@ -1,6 +1,23 @@
 import { AppError, type Rubric } from './types';
 import { calculateScores, parsePoints, points, type ScoreInput } from './score-policy';
 
+export interface AiDiagnosticEntry {
+  event: string;
+  role?: 'vision' | 'judge' | 'general' | 'ocr';
+  stage?: string;
+  model?: string;
+  endpoint?: string;
+  status?: number;
+  durationMs?: number;
+  finishReason?: string | null;
+  hasImages?: boolean;
+  maxTokens?: number;
+  contentLen?: number;
+  reasoningLen?: number;
+  error?: string;
+  rawPreview?: string;
+}
+
 export interface AiGateway {
   chatCompletion(
     role: 'vision' | 'judge',
@@ -8,6 +25,7 @@ export interface AiGateway {
     opts?: { signal?: AbortSignal; maxTokens?: number; temperature?: number },
   ): Promise<string>;
   runOcr(imageDataUrl: string, signal?: AbortSignal): Promise<string | null>;
+  logDiagnostic?(entry: AiDiagnosticEntry): void;
 }
 
 export type Legibility = 'clear' | 'minor_edits' | 'messy' | 'illegible' | 'blank' | 'truncated';
@@ -220,18 +238,251 @@ export async function inspectImageBlob(blob: Blob): Promise<{ dataUrl: string; g
   }
 }
 
-export function extractJsonObject<T = Record<string, unknown>>(raw: string): T {
-  const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-  try {
-    return JSON.parse(cleaned) as T;
-  } catch {
-    const start = cleaned.indexOf('{');
-    const end = cleaned.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      return JSON.parse(cleaned.slice(start, end + 1)) as T;
+const THINK_TAG_BLOCK_RE = /<(think|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const UNCLOSED_THINK_TAG_RE = /<(think|thought|reasoning)\b[^>]*>[\s\S]*$/i;
+const IMAGE_REFUSAL_RE =
+  /无法查看图片|无法识别图片|不支持图片|看不到图片|无法读取图片|cannot\s+(?:view|see|process|read)\s+images?|unable\s+to\s+(?:view|see|process|read)\s+images?|text-only\s+model/i;
+
+function compactPreview(text: string, maxLen = 120): string {
+  const s = text.replace(/\s+/g, ' ').trim();
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, maxLen)}…`;
+}
+
+/** Repair common LLM JSON flaws inside science/math answers (unescaped LaTeX, raw newlines, trailing commas). */
+export function repairJsonText(input: string): string {
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inString) {
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\\') {
+        const next = input[i + 1];
+        if (next === undefined) {
+          out += '\\\\';
+          continue;
+        }
+        if (next === '"' || next === '\\' || next === '/') {
+          out += '\\' + next;
+          i++;
+          continue;
+        }
+        if (next === 'u' && /^[0-9a-fA-F]{4}$/.test(input.slice(i + 2, i + 6))) {
+          out += input.slice(i, i + 6);
+          i += 5;
+          continue;
+        }
+        const afterNext = input.slice(i + 2);
+        if ((next === 'b' || next === 'f') && /^[A-Za-z]/.test(afterNext)) {
+          out += '\\\\' + next;
+          i++;
+          continue;
+        }
+        if (
+          (next === 't' && /^(?:imes|heta|ext|au|an\b|o\b|riangle)/.test(afterNext)) ||
+          (next === 'r' && /^(?:ight|ho|angle)/.test(afterNext)) ||
+          (next === 'n' && /^(?:abla|eq|u\b|ot\b)/.test(afterNext))
+        ) {
+          out += '\\\\' + next;
+          i++;
+          continue;
+        }
+        if (next === 'n' || next === 'r' || next === 't' || next === 'b' || next === 'f') {
+          out += '\\' + next;
+          i++;
+          continue;
+        }
+        out += '\\\\' + next;
+        i++;
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        continue;
+      }
+      out += ch;
+      continue;
     }
-    throw new AppError('AI_FORMAT', '模型未返回有效的 JSON 结构');
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < input.length && /\s/.test(input[j])) j++;
+      if (input[j] === '}' || input[j] === ']') {
+        continue;
+      }
+    }
+    out += ch;
   }
+  return out;
+}
+
+function extractBalancedSpans(text: string, openChar: '{' | '[', closeChar: '}' | ']'): string[] {
+  const spans: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (depth > 0 && inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (depth > 0 && ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === openChar) {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === closeChar && depth > 0) {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        spans.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return spans;
+}
+
+function countUnclosedBraces(text: string): { openBraces: number; closeBraces: number } {
+  let openBraces = 0;
+  let closeBraces = 0;
+  let startedJson = false;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (startedJson && ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      startedJson = true;
+      openBraces++;
+    } else if (ch === '[') {
+      startedJson = true;
+    } else if (ch === '}') {
+      closeBraces++;
+    }
+  }
+  return { openBraces, closeBraces };
+}
+
+function stripReasoningBlocks(raw: string): { trimmed: string; stripped: string; hadThinkTag: boolean } {
+  const trimmed = String(raw || '').replace(/^\uFEFF/, '').trim();
+  const hadThinkTag = /<(think|thought|reasoning)\b[^>]*>/i.test(trimmed);
+  const stripped = trimmed.replace(THINK_TAG_BLOCK_RE, '').replace(UNCLOSED_THINK_TAG_RE, '').trim();
+  return { trimmed, stripped, hadThinkTag };
+}
+
+export function extractJsonObject<T = Record<string, unknown>>(raw: string): T {
+  const { trimmed, stripped, hadThinkTag } = stripReasoningBlocks(raw);
+  if (!trimmed) {
+    throw new AppError('AI_FORMAT', '模型返回内容为空，请检查模型配置或稍后重试');
+  }
+  if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+    throw new AppError('AI_FORMAT', '接口返回了 HTML 网页而非模型 JSON，请检查 AI Base URL 地址是否正确');
+  }
+  if (!stripped && hadThinkTag) {
+    throw new AppError('AI_FORMAT', '模型深度思考过程未结束即被截断，未输出正文 JSON；建议切换非深度思考模型或重试');
+  }
+
+  const jsonTagged: string[] = [];
+  const otherFenced: string[] = [];
+  const fenceRe = /```(json|jsonc|javascript|js)?\s*([\s\S]*?)```/gi;
+  let lastFenceEnd = 0;
+  for (const m of stripped.matchAll(fenceRe)) {
+    const tag = (m[1] || '').toLowerCase();
+    const body = (m[2] || '').trim();
+    if (body) {
+      if (tag === 'json' || tag === 'jsonc') jsonTagged.push(body);
+      else otherFenced.push(body);
+    }
+    lastFenceEnd = (m.index ?? 0) + m[0].length;
+  }
+  const trailingTail = stripped.slice(lastFenceEnd);
+  const unclosedFenceMatch = trailingTail.match(/```(?:json|jsonc|javascript|js)?\s*([\s\S]+)$/i);
+  const unclosedFenced = unclosedFenceMatch?.[1]?.trim() ? [unclosedFenceMatch[1].trim()] : [];
+
+  const directTrimmed = stripped.replace(/^```(?:json|jsonc|javascript|js)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const braceSpans = extractBalancedSpans(stripped, '{', '}').sort((a, b) => b.length - a.length);
+  const bracketSpans = extractBalancedSpans(stripped, '[', ']').sort((a, b) => b.length - a.length);
+
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const addCandidate = (s: string) => {
+    const t = s.trim();
+    if (!t || seen.has(t)) return;
+    seen.add(t);
+    candidates.push(t);
+  };
+
+  for (const c of [...jsonTagged.reverse(), ...otherFenced.reverse(), ...unclosedFenced]) addCandidate(c);
+  addCandidate(stripped);
+  addCandidate(directTrimmed);
+  for (const c of braceSpans) addCandidate(c);
+  for (const c of bracketSpans) addCandidate(c);
+
+  const tryParseJson = (text: string): unknown | undefined => {
+    try {
+      const val = JSON.parse(text) as unknown;
+      if (val && typeof val === 'object') return val;
+    } catch {
+      // ignore
+    }
+    return undefined;
+  };
+
+  for (const candidate of candidates) {
+    const direct = tryParseJson(candidate);
+    if (direct !== undefined) return direct as T;
+    const repaired = tryParseJson(repairJsonText(candidate));
+    if (repaired !== undefined) return repaired as T;
+  }
+
+  const { openBraces, closeBraces } = countUnclosedBraces(stripped);
+  if (openBraces > closeBraces) {
+    const tail = compactPreview(stripped.slice(-80), 80);
+    throw new AppError('AI_FORMAT', `模型返回的 JSON 疑似被截断（输出超出长度上限），请重试或分批拆解（末尾预览：${tail}）`);
+  }
+  throw new AppError('AI_FORMAT', `模型未返回有效的 JSON 结构（原始返回预览：${compactPreview(stripped, 120)}）`);
 }
 
 export function normalizeMathText(input: string): string {
@@ -553,6 +804,54 @@ export function computeObjectiveConfidence(params: {
   };
 }
 
+function normalizeBreakdownPayload(parsed: unknown): {
+  referenceAnswer: string;
+  criteriaRaw: unknown[];
+} {
+  if (Array.isArray(parsed)) {
+    return { referenceAnswer: '', criteriaRaw: parsed };
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    return { referenceAnswer: '', criteriaRaw: [] };
+  }
+  const root = parsed as Record<string, unknown>;
+  let obj = root;
+  const pickCriteria = (r: Record<string, unknown>): unknown[] | null => {
+    for (const k of ['criteria', 'points', 'scoringPoints', 'scoring_points', 'items', 'scorePoints']) {
+      if (Array.isArray(r[k])) return r[k] as unknown[];
+    }
+    return null;
+  };
+  let criteriaRaw = pickCriteria(obj);
+  if (!criteriaRaw) {
+    for (const wrapperKey of ['data', 'result', 'output']) {
+      const nested = obj[wrapperKey];
+      if (Array.isArray(nested)) {
+        criteriaRaw = nested;
+        break;
+      }
+      if (nested && typeof nested === 'object') {
+        const found = pickCriteria(nested as Record<string, unknown>);
+        if (found) {
+          obj = nested as Record<string, unknown>;
+          criteriaRaw = found;
+          break;
+        }
+      }
+    }
+  }
+  const pickRef = (r: Record<string, unknown>): string => {
+    for (const k of ['referenceAnswer', 'reference_answer', 'answer', 'restoredText']) {
+      if (typeof r[k] === 'string' && (r[k] as string).trim()) {
+        return (r[k] as string).trim();
+      }
+    }
+    return '';
+  };
+  const referenceAnswer = pickRef(obj) || pickRef(root);
+  return { referenceAnswer, criteriaRaw: criteriaRaw || [] };
+}
+
 /** Reference answer (text and/or image) -> AI one-click rubric scoring points breakdown. */
 export async function breakdownReferenceAnswer(
   gateway: AiGateway,
@@ -571,7 +870,8 @@ export async function breakdownReferenceAnswer(
     '1) 若附带参考答案图片，必须先完整、准确识别图片中的全部公式、物理符号、单位、数值计算过程及分值标注（如“（2分）”“……1分”“① 2分”），逐条整理写入 referenceAnswer，绝不遗漏图片中的关键步骤；\n' +
     '2) 每个得分点对应明确步骤/公式/结论，优先严格遵循原答案截图中的分段给分标注；\n' +
     '3) 同题若含多小题请分别用 unitLabel 区分，且同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；\n' +
-    '4) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1。';
+    '4) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1；\n' +
+    '5) JSON 字符串内如包含公式反斜杠请写成双反斜杠（如 \\\\frac、\\\\Delta）或改用 Unicode 数学符号（×、÷、²、Δ、θ、√），且仅输出单个纯 JSON 对象，不要附加前后解释性文字。';
   const userText = [
     params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
     params.referenceAnswer.trim()
@@ -589,19 +889,9 @@ export async function breakdownReferenceAnswer(
       ]
     : userText;
 
-  let raw: string;
-  try {
-    raw = await gateway.chatCompletion(
-      hasImages ? 'vision' : 'judge',
-      [
-        { role: 'system', content: sys },
-        { role: 'user', content: userContent },
-      ],
-      { signal, maxTokens: 2048, temperature: 0.1 },
-    );
-  } catch (err) {
-    if ((err as Error).name === 'AbortError' || !hasImages) throw err;
-    // Fallback: if configured primary/vision model is text-only or failed, extract text via auxiliary OCR then use judge
+  let usedOcrFallback = false;
+  const runOcrFallback = async (): Promise<string> => {
+    usedOcrFallback = true;
     const ocrTexts = (
       await Promise.all(
         params.referenceImages.slice(0, 4).map(async (url) => {
@@ -614,29 +904,144 @@ export async function breakdownReferenceAnswer(
         }),
       )
     ).filter((t): t is string => Boolean(t && t.trim()));
-    if (!ocrTexts.length) throw err;
+    if (!ocrTexts.length) return '';
     const ocrUserText = [
       userText,
       `【由辅助 OCR 识别出的参考答案图片文字与公式】\n${ocrTexts.join('\n\n')}`,
     ].join('\n\n');
-    raw = await gateway.chatCompletion(
+    return gateway.chatCompletion(
       'judge',
       [
         { role: 'system', content: sys },
         { role: 'user', content: ocrUserText },
       ],
-      { signal, maxTokens: 2048, temperature: 0.1 },
+      { signal, maxTokens: 4096, temperature: 0.1 },
     );
-  }
-  const parsed = extractJsonObject<{ referenceAnswer?: unknown; criteria?: unknown[] }>(raw);
-  const rows = Array.isArray(parsed.criteria) ? parsed.criteria : [];
-  if (!rows.length) throw new AppError('AI_FORMAT', 'AI 未能拆出有效得分点，请补充参考答案后重试');
+  };
 
+  let raw: string;
+  try {
+    raw = await gateway.chatCompletion(
+      hasImages ? 'vision' : 'judge',
+      [
+        { role: 'system', content: sys },
+        { role: 'user', content: userContent },
+      ],
+      { signal, maxTokens: 4096, temperature: 0.1 },
+    );
+  } catch (err) {
+    if ((err as Error).name === 'AbortError' || !hasImages) throw err;
+    // Fallback: if configured primary/vision model is text-only or failed, extract text via auxiliary OCR then use judge
+    const ocrRaw = await runOcrFallback();
+    if (!ocrRaw) throw err;
+    raw = ocrRaw;
+  }
+
+  const parseOrThrow = (candidateRaw: string) => {
+    const parsed = extractJsonObject<unknown>(candidateRaw);
+    const norm = normalizeBreakdownPayload(parsed);
+    if (!norm.criteriaRaw.length) {
+      throw new AppError('AI_FORMAT', 'AI 未能拆出有效得分点，请补充参考答案后重试');
+    }
+    return norm;
+  };
+
+  let norm: { referenceAnswer: string; criteriaRaw: unknown[] };
+  try {
+    norm = parseOrThrow(raw);
+  } catch (firstErr) {
+    if ((firstErr as Error).name === 'AbortError') throw firstErr;
+    gateway.logDiagnostic?.({
+      event: 'format_error',
+      stage: 'breakdownReferenceAnswer',
+      hasImages,
+      error: (firstErr as Error).message,
+      rawPreview: raw.slice(0, 600),
+    });
+
+    const { stripped } = stripReasoningBlocks(raw);
+    let recovered = false;
+
+    if (hasImages && IMAGE_REFUSAL_RE.test(stripped)) {
+      if (!usedOcrFallback) {
+        const ocrRaw = await runOcrFallback();
+        if (ocrRaw) {
+          norm = parseOrThrow(ocrRaw);
+          recovered = true;
+        }
+      }
+      if (!recovered) {
+        throw new AppError(
+          'AI_CONFIG',
+          '当前视觉模型回复称无法查看图片；请在「设置 → AI 模型」中为视觉识图配置支持图片的模型（如 Qwen-VL / GLM-4V / 豆包 VL）或开启辅助 OCR',
+        );
+      }
+    }
+
+    if (!recovered && stripped.length >= 12 && !/^<!doctype\s+html\b|^<html\b/i.test(stripped)) {
+      try {
+        const reformatUser = [
+          params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
+          params.totalScoreHint ? `【参考总分提示】${params.totalScoreHint} 分` : '',
+          '【前一步模型已经识别/生成的参考答案文本（尚未整理为合法 JSON）】',
+          stripped.slice(0, 8000),
+          '请严格保留上面文本中的所有公式、步骤、数值与给分标注，直接整理输出为严格合法的纯 JSON 格式：{"referenceAnswer":"...","criteria":[...]}。',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        const reformatted = await gateway.chatCompletion(
+          'judge',
+          [
+            { role: 'system', content: sys },
+            { role: 'user', content: reformatUser },
+          ],
+          { signal, maxTokens: 4096, temperature: 0 },
+        );
+        norm = parseOrThrow(reformatted);
+        recovered = true;
+      } catch (reformatErr) {
+        if ((reformatErr as Error).name === 'AbortError') throw reformatErr;
+        gateway.logDiagnostic?.({
+          event: 'format_error',
+          stage: 'breakdownReferenceAnswer:reformat',
+          hasImages,
+          error: (reformatErr as Error).message,
+          rawPreview: stripped.slice(0, 400),
+        });
+      }
+    }
+
+    if (!recovered && hasImages && !usedOcrFallback) {
+      try {
+        const ocrRaw = await runOcrFallback();
+        if (ocrRaw) {
+          norm = parseOrThrow(ocrRaw);
+          recovered = true;
+        }
+      } catch (ocrErr) {
+        if ((ocrErr as Error).name === 'AbortError') throw ocrErr;
+        gateway.logDiagnostic?.({
+          event: 'format_error',
+          stage: 'breakdownReferenceAnswer:ocrFallback',
+          hasImages,
+          error: (ocrErr as Error).message,
+        });
+      }
+    }
+
+    if (!recovered) throw firstErr;
+  }
+
+  const rows = norm!.criteriaRaw;
   const criteria: DraftCriterion[] = rows.slice(0, 30).map((item, idx) => {
     const r = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    const maxScore = String(r.maxScore ?? '2').trim();
-    const stepScore = String(r.stepScore ?? '0.5').trim();
-    const unitMax = String(r.unitMax ?? maxScore).trim();
+    const maxScore = String(r.maxScore ?? r.max_score ?? r.score ?? r.points ?? '2').trim();
+    const stepScore = String(r.stepScore ?? r.step_score ?? r.step ?? '0.5').trim();
+    const unitMax = String(r.unitMax ?? r.unit_max ?? maxScore).trim();
+    const desc =
+      typeof item === 'string'
+        ? item
+        : r.description ?? r.desc ?? r.content ?? r.point ?? r.step ?? r.title;
     // Validate numeric strings safely; fall back to clean defaults
     const safeScore = (s: string, fb: string) => {
       try {
@@ -648,17 +1053,21 @@ export async function breakdownReferenceAnswer(
     const m = safeScore(maxScore, '2');
     const st = safeScore(stepScore, '0.5');
     return {
-      unitLabel: String(r.unitLabel || '第 1 小题').trim().slice(0, 60),
+      unitLabel: String(r.unitLabel ?? r.unit_label ?? r.subQuestion ?? r.question ?? '第 1 小题')
+        .trim()
+        .slice(0, 60),
       unitMax: safeScore(unitMax, m),
-      description: String(r.description || `得分点 ${idx + 1}`).trim().slice(0, 500),
+      description: String(desc || `得分点 ${idx + 1}`)
+        .trim()
+        .slice(0, 500),
       maxScore: m,
       stepScore: parsePoints(st) > parsePoints(m) || parsePoints(st) === 0 ? m : st,
-      exclusiveGroup: String(r.exclusiveGroup || '').trim().slice(0, 60),
+      exclusiveGroup: String(r.exclusiveGroup ?? r.exclusive_group ?? '').trim().slice(0, 60),
     };
   });
 
   return {
-    referenceAnswer: String(parsed.referenceAnswer || params.referenceAnswer || '').trim(),
+    referenceAnswer: String(norm!.referenceAnswer || params.referenceAnswer || '').trim(),
     criteria,
   };
 }
@@ -723,7 +1132,7 @@ export async function runBlindScanStage(
         { role: 'system', content: blindSystem },
         { role: 'user', content: userParts },
       ],
-      { signal, maxTokens: 2048, temperature: 0 },
+      { signal, maxTokens: 3072, temperature: 0 },
     ),
     Promise.all(
       params.imageDataUrls.map(async (url) => {
@@ -737,12 +1146,29 @@ export async function runBlindScanStage(
     ),
   ]);
 
-  const parsed = extractJsonObject<{
+  let parsed: {
     restoredText?: unknown;
     formulas?: unknown[];
     legibility?: unknown;
     legibilityNote?: unknown;
-  }>(vlmRaw);
+  };
+  try {
+    parsed = extractJsonObject<{
+      restoredText?: unknown;
+      formulas?: unknown[];
+      legibility?: unknown;
+      legibilityNote?: unknown;
+    }>(vlmRaw);
+  } catch (err) {
+    gateway.logDiagnostic?.({
+      event: 'format_error',
+      stage: 'runBlindScanStage',
+      hasImages: true,
+      error: (err as Error).message,
+      rawPreview: vlmRaw.slice(0, 600),
+    });
+    throw err;
+  }
   const restoredText = String(parsed.restoredText ?? '').trim();
   const formulas = Array.isArray(parsed.formulas) ? parsed.formulas.map((x) => String(x).trim()).filter(Boolean) : [];
   const rawLeg = String(parsed.legibility || 'clear') as Legibility;
@@ -846,10 +1272,22 @@ export async function runScoringStage(
       { role: 'system', content: judgeSystem },
       { role: 'user', content: judgeUser },
     ],
-    { signal, maxTokens: 2048, temperature: 0 },
+    { signal, maxTokens: 3072, temperature: 0 },
   );
 
-  const parsed = extractJsonObject<{ adoptions?: unknown[]; overallComment?: unknown }>(raw);
+  let parsed: { adoptions?: unknown[]; overallComment?: unknown };
+  try {
+    parsed = extractJsonObject<{ adoptions?: unknown[]; overallComment?: unknown }>(raw);
+  } catch (err) {
+    gateway.logDiagnostic?.({
+      event: 'format_error',
+      stage: 'runScoringStage',
+      hasImages: false,
+      error: (err as Error).message,
+      rawPreview: raw.slice(0, 600),
+    });
+    throw err;
+  }
   const rawList = Array.isArray(parsed.adoptions) ? parsed.adoptions : [];
   const byId = new Map<string, Record<string, unknown>>();
   for (const row of rawList) {

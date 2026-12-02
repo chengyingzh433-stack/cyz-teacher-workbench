@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   ExternalLink,
+  FileText,
   KeyRound,
   RefreshCw,
   ShieldCheck,
@@ -235,17 +236,33 @@ export function AiSettingsTab({
             全站统一配置：智学网伴侣 AI 阅卷、学情助教、物理题库识图与带班素材均直接复用此处模型，无需重复配置。
           </span>
         </div>
-        <Button
-          size="xs"
-          variant="danger-ghost"
-          onClick={async () => {
-            const updated = await window.workbenchApi.ai.clearKeys();
-            setAiView(updated);
-            onNotify('已清除全部已存 API Key');
-          }}
-        >
-          <Trash2 className="w-3.5 h-3.5" /> 清空密钥
-        </Button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={async () => {
+              try {
+                const res = await window.workbenchApi.ai.openDiagnosticLog();
+                onNotify(`已在系统文件夹定位 AI 诊断日志：${res.path}`);
+              } catch (e) {
+                onNotify((e as Error).message, 'err');
+              }
+            }}
+          >
+            <FileText className="w-3.5 h-3.5" /> 查看诊断日志
+          </Button>
+          <Button
+            size="xs"
+            variant="danger-ghost"
+            onClick={async () => {
+              const updated = await window.workbenchApi.ai.clearKeys();
+              setAiView(updated);
+              onNotify('已清除全部已存 API Key');
+            }}
+          >
+            <Trash2 className="w-3.5 h-3.5" /> 清空密钥
+          </Button>
+        </div>
       </div>
 
       {/* Card 1: Unified Default Model */}

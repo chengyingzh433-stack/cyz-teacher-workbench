@@ -11,6 +11,7 @@ import {
   breakdownReferenceAnswer,
   compareVlmWithOcr,
   computeObjectiveConfidence,
+  extractJsonObject,
   highlightScanSegments,
   runBlindScanStage,
   runScoringStage,
@@ -216,4 +217,145 @@ test('AI 开放平台跳转链接与 OCR/视觉预设完整性校验', () => {
   assert.ok(AI_PRESETS.ocrHttp.some((p) => p.id === 'pix2text'));
   assert.equal(findPlatformLinkForUrl('https://api.siliconflow.cn/v1')?.id, 'siliconflow');
   assert.equal(findPlatformLinkForUrl('https://api.deepseek.com')?.id, 'deepseek');
+});
+
+test('extractJsonObject 容错解析：思维链标签、未转义 LaTeX 反斜杠、裸换行与尾逗号', () => {
+  // 1. <think> containing LaTeX braces + leading prose + fenced JSON + unescaped LaTeX + trailing comma
+  const tricky = [
+    '<think>先推导 \\frac{1}{2}mv^2 = mgh，注意 \\theta 与 \\Delta E。</think>',
+    '以下是整理后的结果（公式见 {1} 与 {2}）：',
+    '```json',
+    '{',
+    '  "referenceAnswer": "第一行：v_0 = 2 m/s\n第二行：由 \\Delta E = \\frac{1}{2}mv^2 = \\sqrt{2gh} \\times \\theta + \\beta \\right \\nabla \\(F=ma\\)",',
+    '  "criteria": [',
+    '    { "description": "写出动能定理 \\frac{1}{2}mv^2", "maxScore": "2", "stepScore": "1", },',
+    '  ],',
+    '}',
+    '```',
+    '以上为全部得分点。',
+  ].join('\n');
+
+  const parsed = extractJsonObject<{ referenceAnswer: string; criteria: Array<{ description: string }> }>(tricky);
+  assert.ok(parsed.referenceAnswer.includes('第一行：v_0 = 2 m/s\n第二行：'));
+  assert.ok(parsed.referenceAnswer.includes('\\frac{1}{2}mv^2'));
+  assert.ok(parsed.referenceAnswer.includes('\\Delta E'));
+  assert.ok(parsed.referenceAnswer.includes('\\sqrt{2gh}'));
+  assert.ok(parsed.referenceAnswer.includes('\\times'));
+  assert.ok(parsed.referenceAnswer.includes('\\theta'));
+  assert.ok(parsed.referenceAnswer.includes('\\beta'));
+  assert.ok(parsed.referenceAnswer.includes('\\right'));
+  assert.ok(parsed.referenceAnswer.includes('\\nabla'));
+  assert.ok(parsed.referenceAnswer.includes('\\(F=ma\\)'));
+  assert.equal(parsed.criteria.length, 1);
+
+  // 2. HTML error page detection
+  assert.throws(
+    () => extractJsonObject('<!DOCTYPE html><html><body>502 Bad Gateway</body></html>'),
+    /HTML 网页/,
+  );
+
+  // 3. Unclosed <think> truncation detection
+  assert.throws(
+    () => extractJsonObject('<think>正在仔细辨认图片中的公式 \\frac{1}{2}'),
+    /深度思考过程未结束即被截断/,
+  );
+
+  // 4. Truncated JSON inside object detection
+  assert.throws(
+    () => extractJsonObject('{"referenceAnswer":"解：动能定理","criteria":[{"description":"第一步'),
+    /疑似被截断/,
+  );
+
+  // 5. Plain text failure preserves diagnostic preview
+  assert.throws(
+    () => extractJsonObject('这道题无法判断学生字迹'),
+    /原始返回预览：这道题无法判断学生字迹/,
+  );
+});
+
+test('MainAiProxy 深度思考耗尽诊断、HTML/SSE 兼容与脱敏诊断日志落盘', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cyz-ai-diag-'));
+  const kc = new AiKeychainStore(dir);
+  const proxy = new MainAiProxy(kc, dir);
+  const secretKey = 'sk-super-secret-token-123456';
+
+  kc.save({
+    general: { provider: 'deepseek', url: '', model: 'deepseek-reasoner', key: secretKey },
+    vision: { mode: 'inherit', url: '', model: '' },
+    judge: { mode: 'inherit', url: '', model: '' },
+    ocr: { mode: 'off', url: '', model: '' },
+  });
+
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Empty content + reasoning_content + finish_reason='length' -> actionable reasoning error
+  globalThis.fetch = (async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'length',
+            message: {
+              content: '',
+              reasoning_content: `推理中引用 Bearer ${secretKey} 与 data:image/png;base64,ABCDEF1234567890`,
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    )) as typeof fetch;
+
+  await assert.rejects(
+    () =>
+      proxy.chatCompletion('judge', [
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,SECRETIMGDATA' } }] },
+      ]),
+    /深度思考耗尽了输出上限/,
+  );
+
+  // 2. HTTP 200 HTML response -> Base URL guidance
+  globalThis.fetch = (async () =>
+    new Response('<html><body>Nginx 404</body></html>', { status: 200 })) as typeof fetch;
+  await assert.rejects(
+    () => proxy.chatCompletion('judge', [{ role: 'user', content: 'hi' }]),
+    /HTML 网页/,
+  );
+
+  // 3. HTTP 200 upstream { error } envelope
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: { code: 'invalid_model', message: `model bad ${secretKey}` } }), {
+      status: 200,
+    })) as typeof fetch;
+  await assert.rejects(
+    () => proxy.chatCompletion('judge', [{ role: 'user', content: 'hi' }]),
+    /模型服务返回错误/,
+  );
+
+  // 4. SSE data chunks fallback despite stream:false
+  globalThis.fetch = (async () =>
+    new Response(
+      [
+        'data: {"choices":[{"delta":{"content":"{\\"ok\\":"}}]}',
+        'data: {"choices":[{"delta":{"content":"true}"},"finish_reason":"stop"}]}',
+        'data: [DONE]',
+      ].join('\n'),
+      { status: 200 },
+    )) as typeof fetch;
+  const sseText = await proxy.chatCompletion('judge', [{ role: 'user', content: 'hi' }]);
+  assert.equal(sseText, '{"ok":true}');
+
+  // 5. Verify diagnostic log file exists and contains ZERO API key / base64 image data
+  const logs = proxy.getRecentDiagnosticLogs(20);
+  assert.ok(logs.path && fs.existsSync(logs.path));
+  assert.ok(logs.entries.length >= 4);
+  const fullLog = fs.readFileSync(logs.path, 'utf8');
+  assert.equal(fullLog.includes(secretKey), false, 'Diagnostic log must NEVER contain API keys');
+  assert.equal(fullLog.includes('SECRETIMGDATA'), false, 'Diagnostic log must NEVER contain request base64 images');
+  assert.equal(fullLog.includes('ABCDEF1234567890'), false, 'Diagnostic log must redact base64 payloads in previews');
+  assert.ok(fullLog.includes('chat_empty'));
+  assert.ok(fullLog.includes('chat_ok'));
 });

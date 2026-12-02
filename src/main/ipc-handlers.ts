@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { breakdownReferenceAnswer, runBlindScanStage, runScoringStage } from '../shared/ai-engine';
 import { inferMapping } from '../shared/gradebook/recognize';
@@ -296,6 +297,26 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle(
     'ai:generateHomeroomMaterial',
     wrap((p) => aiProxy.generateHomeroomMaterial(db(), p)),
+  );
+  ipcMain.handle('ai:getDiagnosticLogs', wrap(() => aiProxy.getRecentDiagnosticLogs(60)));
+  ipcMain.handle(
+    'ai:openDiagnosticLog',
+    wrap(() => {
+      const logPath = aiProxy.getDiagnosticLogPath();
+      if (!logPath) {
+        throw new Error('当前运行环境未启用本地 AI 诊断日志目录');
+      }
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      if (!fs.existsSync(logPath)) {
+        fs.writeFileSync(
+          logPath,
+          `${JSON.stringify({ ts: new Date().toISOString(), event: 'log_initialized', note: 'AI 诊断日志已就绪（绝不记录 API Key 与图片原图）' })}\n`,
+          'utf8',
+        );
+      }
+      shell.showItemInFolder(logPath);
+      return { path: logPath };
+    }),
   );
 
   // Homeroom Workbench (带班工作台)
