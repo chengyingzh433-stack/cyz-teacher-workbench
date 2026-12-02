@@ -40,10 +40,12 @@ export function GradingItemModal({
   const [iRefAns, setIRefAns] = useState('');
   const [iRefImgs, setIRefImgs] = useState<string[]>([]);
   const [iCriteria, setICriteria] = useState<CriterionDraft[]>(DEFAULT_CRITERIA);
+  const [criteriaTouched, setCriteriaTouched] = useState(false);
   const [aiBreaking, setAiBreaking] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setCriteriaTouched(false);
     setILabel(editingItem?.label || String(nextItemNumber));
     setIPrompt(editingItem?.prompt || '');
     setIRefAns(editingItem?.rubric?.referenceAnswer || '');
@@ -72,7 +74,7 @@ export function GradingItemModal({
         prompt: iPrompt,
         referenceAnswer: iRefAns,
         referenceImageDataUrls: useImgs,
-        totalScoreHint: totalHint > 0 ? String(totalHint) : undefined,
+        totalScoreHint: (editingItem || criteriaTouched) && totalHint > 0 ? String(totalHint) : undefined,
       });
       if (res.referenceAnswer) setIRefAns(res.referenceAnswer);
       setICriteria(
@@ -255,12 +257,13 @@ export function GradingItemModal({
             <span className="text-xs font-semibold">得分点清单</span>
             <Button
               size="xs"
-              onClick={() =>
+              onClick={() => {
+                setCriteriaTouched(true);
                 setICriteria([
                   ...iCriteria,
                   { unitLabel: '第 1 问', description: '', maxScore: '2', stepScore: '1' },
-                ])
-              }
+                ]);
+              }}
             >
               <Plus className="w-3.5 h-3.5" /> 加一条得分点
             </Button>
@@ -290,6 +293,7 @@ export function GradingItemModal({
               <Input
                 value={c.maxScore}
                 onChange={(e) => {
+                  setCriteriaTouched(true);
                   const next = [...iCriteria];
                   next[idx] = { ...c, maxScore: e.target.value };
                   setICriteria(next);
@@ -311,7 +315,10 @@ export function GradingItemModal({
                 size="xs"
                 variant="danger-ghost"
                 disabled={iCriteria.length <= 1}
-                onClick={() => setICriteria(iCriteria.filter((_, i) => i !== idx))}
+                onClick={() => {
+                  setCriteriaTouched(true);
+                  setICriteria(iCriteria.filter((_, i) => i !== idx));
+                }}
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </Button>

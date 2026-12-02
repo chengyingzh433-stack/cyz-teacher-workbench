@@ -43,6 +43,7 @@ export function ZhixueRubricCard({
   const [expandImageIdx, setExpandImageIdx] = useState<number | null>(null);
   const [draggingImg, setDraggingImg] = useState(false);
   const [maxScore, setMaxScore] = useState('6');
+  const [maxScoreExplicit, setMaxScoreExplicit] = useState(false);
   const [stepScore, setStepScore] = useState('1');
   const [criteria, setCriteria] = useState<QuickCriterionDraft[]>([]);
   const [breakingDown, setBreakingDown] = useState(false);
@@ -182,7 +183,11 @@ export function ZhixueRubricCard({
         prompt: prompt.trim(),
         referenceAnswer: refAnswer.trim(),
         referenceImageDataUrls: useImages,
-        totalScoreHint: maxScore.trim() || undefined,
+        totalScoreHint: maxScoreExplicit
+          ? maxScore.trim() || undefined
+          : inferredMax !== null
+            ? String(inferredMax)
+            : undefined,
       });
       if (res.referenceAnswer) setRefAnswer(res.referenceAnswer);
       if (res.criteria.length) {
@@ -369,7 +374,10 @@ export function ZhixueRubricCard({
                   <span className="shrink-0 whitespace-nowrap">满分</span>
                   <Input
                     value={maxScore}
-                    onChange={(e) => setMaxScore(e.target.value)}
+                    onChange={(e) => {
+                      setMaxScore(e.target.value);
+                      setMaxScoreExplicit(true);
+                    }}
                     className="h-7 text-xs tabular-nums"
                   />
                 </label>
@@ -389,6 +397,7 @@ export function ZhixueRubricCard({
                     title="从左侧网页探测到的得分选项自动填入满分与步长"
                     onClick={() => {
                       setMaxScore(String(inferredMax));
+                      setMaxScoreExplicit(true);
                       if (inferredStep !== null) setStepScore(String(inferredStep));
                       onNotify(`已同步网页分值：满分 ${inferredMax}，步长 ${inferredStep ?? 1}`);
                     }}

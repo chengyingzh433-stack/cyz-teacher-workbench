@@ -359,3 +359,206 @@ test('MainAiProxy 深度思考耗尽诊断、HTML/SSE 兼容与脱敏诊断日�
   assert.ok(fullLog.includes('chat_empty'));
   assert.ok(fullLog.includes('chat_ok'));
 });
+
+test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（思考耗尽 / HTTP 400 max_tokens）', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cyz-ai-retry-'));
+  const kc = new AiKeychainStore(dir);
+  const proxy = new MainAiProxy(kc, dir);
+
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. deepseek-flash on api.deepseek.com: omits max_tokens & passes reasoning_effort:'low'
+  kc.save({
+    general: { provider: 'deepseek', url: '', model: 'deepseek-flash', key: 'ds-test-key' },
+    vision: { mode: 'inherit', url: '', model: '' },
+    judge: { mode: 'inherit', url: '', model: '' },
+    ocr: { mode: 'off', url: '', model: '' },
+  });
+
+  const dsPayloads: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    dsPayloads.push(body);
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                restoredText: 'F = ma',
+                formulas: ['F = ma'],
+                legibility: 'clear',
+                legibilityNote: '字迹清晰',
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const scanRes = await runBlindScanStage(proxy, {
+    imageDataUrls: ['data:image/png;base64,AA'],
+    imageGate: clearGate,
+  });
+  assert.equal(scanRes.restoredText, 'F = ma');
+  assert.equal('max_tokens' in dsPayloads[0], false, 'deepseek-flash on DeepSeek endpoint must omit max_tokens');
+  assert.equal(dsPayloads[0].reasoning_effort, 'low');
+
+  // 2. deepseek-flash exhausting reasoning even with 'low' automatically retries ONCE with 'none'
+  const flashRetryEfforts: Array<unknown> = [];
+  let flashAttempt = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    flashAttempt++;
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    flashRetryEfforts.push(body.reasoning_effort);
+    if (flashAttempt === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: '长考耗尽' } }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                referenceAnswer: '15.(7分) 解得 v=10 m/s',
+                criteria: [{ description: '列出动能定理', maxScore: '2', stepScore: '1' }],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const breakdownOut = await breakdownReferenceAnswer(proxy, {
+    prompt: '',
+    referenceAnswer: '',
+    referenceImages: ['data:image/png;base64,AA'],
+  });
+  assert.deepEqual(flashRetryEfforts, ['low', 'none']);
+  assert.equal(breakdownOut.criteria.length, 1);
+
+  // 3. Non-DeepSeek provider (DashScope qwen-vl-max): sends max_tokens:8192 and NO reasoning_effort
+  kc.save({
+    general: {
+      provider: 'custom',
+      url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+      model: 'qwen-vl-max',
+      key: 'qwen-key',
+    },
+    vision: { mode: 'inherit', url: '', model: '' },
+    judge: { mode: 'inherit', url: '', model: '' },
+    ocr: { mode: 'off', url: '', model: '' },
+  });
+
+  const qwenPayloads: Array<Record<string, unknown>> = [];
+  let qwenCall = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    qwenCall++;
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    qwenPayloads.push(body);
+    if (qwenCall === 1) {
+      return new Response('max_tokens valid range is [1, 4096]', { status: 400 });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                adoptions: [
+                  { criterionId: 'c1', status: 'full', suggestedScore: '2', quote: 'F = ma', reason: 'ok' },
+                  { criterionId: 'c2', status: 'full', suggestedScore: '2', quote: '2.5', reason: 'ok' },
+                ],
+                overallComment: 'good',
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const scoreOut = await runScoringStage(proxy, {
+    scan: scanRes,
+    scanText: '由 F = ma 得 a = 2.5 m/s²',
+    rubric: sampleRubric,
+    itemPrompt: '求加速度',
+    threshold: 88,
+  });
+  assert.equal(scoreOut.totalUnits, 400);
+  assert.equal('reasoning_effort' in qwenPayloads[0], false);
+  assert.equal(qwenPayloads[0].max_tokens, 8192);
+  assert.equal(qwenPayloads[1].max_tokens, 4096, 'HTTP 400 max_tokens limit must auto-retry with cap 4096');
+
+  // 4. Unknown custom thinking model exhausting max_tokens automatically retries ONCE without max_tokens
+  kc.save({
+    general: {
+      provider: 'custom',
+      url: 'https://example-proxy.local/v1',
+      model: 'my-custom-vlm',
+      key: 'custom-key',
+    },
+    vision: { mode: 'inherit', url: '', model: '' },
+    judge: { mode: 'inherit', url: '', model: '' },
+    ocr: { mode: 'off', url: '', model: '' },
+  });
+
+  const customPayloads: Array<Record<string, unknown>> = [];
+  let customCall = 0;
+  globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    customCall++;
+    const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    customPayloads.push(body);
+    if (customCall === 1) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'thinking...' } }],
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify({
+                restoredText: 'v = 10 m/s',
+                formulas: [],
+                legibility: 'clear',
+                legibilityNote: 'ok',
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const customOut = await runBlindScanStage(proxy, {
+    imageDataUrls: ['data:image/png;base64,AA'],
+    imageGate: clearGate,
+  });
+  assert.equal(customOut.restoredText, 'v = 10 m/s');
+  assert.equal(customPayloads[0].max_tokens, 8192);
+  assert.equal('max_tokens' in customPayloads[1], false, 'Unknown thinking model retry must omit max_tokens');
+});

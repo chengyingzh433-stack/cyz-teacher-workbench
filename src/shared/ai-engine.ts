@@ -12,6 +12,7 @@ export interface AiDiagnosticEntry {
   finishReason?: string | null;
   hasImages?: boolean;
   maxTokens?: number;
+  reasoningEffort?: string;
   contentLen?: number;
   reasoningLen?: number;
   error?: string;
@@ -22,7 +23,7 @@ export interface AiGateway {
   chatCompletion(
     role: 'vision' | 'judge',
     messages: unknown[],
-    opts?: { signal?: AbortSignal; maxTokens?: number; temperature?: number },
+    opts?: { signal?: AbortSignal; maxTokens?: number; temperature?: number; reasoningEffort?: 'none' | 'low' | 'high' },
   ): Promise<string>;
   runOcr(imageDataUrl: string, signal?: AbortSignal): Promise<string | null>;
   logDiagnostic?(entry: AiDiagnosticEntry): void;
@@ -871,13 +872,16 @@ export async function breakdownReferenceAnswer(
     '2) 每个得分点对应明确步骤/公式/结论，优先严格遵循原答案截图中的分段给分标注；\n' +
     '3) 同题若含多小题请分别用 unitLabel 区分，且同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；\n' +
     '4) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1；\n' +
-    '5) JSON 字符串内如包含公式反斜杠请写成双反斜杠（如 \\\\frac、\\\\Delta）或改用 Unicode 数学符号（×、÷、²、Δ、θ、√），且仅输出单个纯 JSON 对象，不要附加前后解释性文字。';
+    '5) JSON 字符串内如包含公式反斜杠请写成双反斜杠（如 \\\\frac、\\\\Delta）或改用 Unicode 数学符号（×、÷、²、Δ、θ、√），且仅输出单个纯 JSON 对象，不要附加前后解释性文字；\n' +
+    '6) 若图片/原文分值标注与参考总分提示不一致，一律以图片/原文标注为准，不要反复纠结，直接简洁输出纯 JSON。';
   const userText = [
     params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
     params.referenceAnswer.trim()
       ? `【参考答案文字】\n${params.referenceAnswer.trim()}`
       : '【参考答案】请仔细识别下方参考答案图片中的完整文字、公式与给分标注，整理输出 referenceAnswer 并拆解为得分点清单。',
-    params.totalScoreHint ? `【参考总分提示】${params.totalScoreHint} 分` : '',
+    params.totalScoreHint
+      ? `【参考总分提示（仅供参考）】${params.totalScoreHint} 分；若图片或参考答案原文已标出各步分值或总分，一律以图片/原文标注为准，无需纠结差异。`
+      : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -915,7 +919,7 @@ export async function breakdownReferenceAnswer(
         { role: 'system', content: sys },
         { role: 'user', content: ocrUserText },
       ],
-      { signal, maxTokens: 4096, temperature: 0.1 },
+      { signal, maxTokens: 8192, temperature: 0.1, reasoningEffort: 'low' },
     );
   };
 
@@ -927,7 +931,7 @@ export async function breakdownReferenceAnswer(
         { role: 'system', content: sys },
         { role: 'user', content: userContent },
       ],
-      { signal, maxTokens: 4096, temperature: 0.1 },
+      { signal, maxTokens: 8192, temperature: 0.1, reasoningEffort: 'low' },
     );
   } catch (err) {
     if ((err as Error).name === 'AbortError' || !hasImages) throw err;
@@ -995,7 +999,7 @@ export async function breakdownReferenceAnswer(
             { role: 'system', content: sys },
             { role: 'user', content: reformatUser },
           ],
-          { signal, maxTokens: 4096, temperature: 0 },
+          { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
         );
         norm = parseOrThrow(reformatted);
         recovered = true;
@@ -1114,7 +1118,8 @@ export async function runBlindScanStage(
     '1. 严禁改正学生的计算错误、符号错误或单位错误；学生写错什么就如实还原什么！\n' +
     '2. 严禁凭空脑补学生没写的步骤；涂改划掉的内容用 [涂改] 标出，实在看不清的字标 [模糊]；\n' +
     '3. 仅返回严格 JSON（不要附加其他文字）：\n' +
-    '{"restoredText":"逐行复原的学生完整手写文字与公式","formulas":["提取的关键公式1","结果2"],"legibility":"clear|minor_edits|messy|illegible|blank|truncated","legibilityNote":"一句简短客观的字迹清晰度说明"}';
+    '{"restoredText":"逐行复原的学生完整手写文字与公式","formulas":["提取的关键公式1","结果2"],"legibility":"clear|minor_edits|messy|illegible|blank|truncated","legibilityNote":"一句简短客观的字迹清晰度说明"}\n' +
+    '4. 遇到实在辨认不清的单个字/符号直接标 [模糊] 即可，不要反复纠结或冗长推理；公式反斜杠请双转义或改用 Unicode 数学符号（×、÷、²、Δ、θ、√），快速输出单个纯 JSON 对象。';
 
   const userParts = [
     {
@@ -1132,7 +1137,7 @@ export async function runBlindScanStage(
         { role: 'system', content: blindSystem },
         { role: 'user', content: userParts },
       ],
-      { signal, maxTokens: 3072, temperature: 0 },
+      { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
     ),
     Promise.all(
       params.imageDataUrls.map(async (url) => {
@@ -1272,7 +1277,7 @@ export async function runScoringStage(
       { role: 'system', content: judgeSystem },
       { role: 'user', content: judgeUser },
     ],
-    { signal, maxTokens: 3072, temperature: 0 },
+    { signal, maxTokens: 8192, temperature: 0, reasoningEffort: 'low' },
   );
 
   let parsed: { adoptions?: unknown[]; overallComment?: unknown };

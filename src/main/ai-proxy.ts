@@ -47,6 +47,25 @@ function safeEndpointLabel(endpoint: string): string {
   }
 }
 
+export function isDeepSeekEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === 'api.deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return false;
+  }
+}
+
+export function isDeepSeekFlashModel(model: string): boolean {
+  return /deepseek-flash/i.test(model);
+}
+
+export function isLikelyReasoningModel(model: string): boolean {
+  return /deepseek-flash|deepseek-reasoner|deepseek-r1|\br1\b|qwq|thinking|\bo1\b|\bo3\b|\bo4\b|gemini-2\.5|seed-1\.|glm-4\.5|glm-z1|kimi-k2-thinking/i.test(
+    model,
+  );
+}
+
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
   if (!response.ok) {
     let detail = '';
@@ -369,115 +388,238 @@ export class MainAiProxy implements AiGateway {
   async chatCompletion(
     role: 'vision' | 'judge' | 'general',
     messages: unknown[],
-    opts: { signal?: AbortSignal; maxTokens?: number; temperature?: number } = {},
+    opts: {
+      signal?: AbortSignal;
+      maxTokens?: number;
+      temperature?: number;
+      reasoningEffort?: 'none' | 'low' | 'high';
+    } = {},
   ): Promise<string> {
     const resolved = this.keychain.resolveChatRole(role);
-    const maxTokens = opts.maxTokens ?? 2048;
+    const isDsEndpoint = isDeepSeekEndpoint(resolved.endpoint);
+    const isDsFlash = isDeepSeekFlashModel(resolved.model);
+    const isReasoning = isLikelyReasoningModel(resolved.model);
+
+    let reqMaxTokens: number | undefined = opts.maxTokens ?? 2048;
+    let reqReasoningEffort: 'none' | 'low' | 'high' | undefined =
+      opts.reasoningEffort && isDsEndpoint && isDsFlash ? opts.reasoningEffort : undefined;
+    if (isReasoning) {
+      if (isDsEndpoint) {
+        reqMaxTokens = undefined;
+      } else {
+        reqMaxTokens = Math.max(reqMaxTokens, 16384);
+      }
+    }
+
     const hasImages = JSON.stringify(messages).includes('image_url');
     const endpoint = safeEndpointLabel(resolved.endpoint);
-    const startedAt = Date.now();
-
-    const payload = JSON.stringify({
-      model: resolved.model,
-      messages,
-      stream: false,
-      max_tokens: maxTokens,
-      temperature: opts.temperature ?? 0.2,
-    });
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (resolved.key) headers.Authorization = `Bearer ${resolved.key}`;
 
-    let raw = '';
-    try {
-      const response = await fetch(resolved.endpoint, {
-        method: 'POST',
-        headers,
-        body: payload,
-        signal: opts.signal,
-      });
-      raw = await readBoundedText(response, 2 * 1024 * 1024);
-    } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
+    const buildPayload = (maxTok?: number, effort?: 'none' | 'low' | 'high') => {
+      const body: Record<string, unknown> = {
+        model: resolved.model,
+        messages,
+        stream: false,
+        temperature: opts.temperature ?? 0.2,
+      };
+      if (maxTok !== undefined) body.max_tokens = maxTok;
+      if (effort !== undefined) body.reasoning_effort = effort;
+      return JSON.stringify(body);
+    };
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const attemptStartedAt = Date.now();
+      const payload = buildPayload(reqMaxTokens, reqReasoningEffort);
+
+      let raw = '';
+      try {
+        const response = await fetch(resolved.endpoint, {
+          method: 'POST',
+          headers,
+          body: payload,
+          signal: opts.signal,
+        });
+        raw = await readBoundedText(response, 2 * 1024 * 1024);
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') throw err;
         const msg = (err as Error).message || String(err);
         const statusMatch = msg.match(/HTTP (\d{3})/);
+        const statusCode = statusMatch ? Number(statusMatch[1]) : undefined;
+
+        if (attempt === 0 && statusCode === 400) {
+          if (reqReasoningEffort !== undefined && /reasoning_effort|thinking|unrecognized|unknown/i.test(msg)) {
+            this.logDiagnostic({
+              event: 'chat_param_retry',
+              role,
+              model: resolved.model,
+              endpoint,
+              status: 400,
+              durationMs: Date.now() - attemptStartedAt,
+              hasImages,
+              maxTokens: reqMaxTokens,
+              reasoningEffort: reqReasoningEffort,
+              error: msg,
+            });
+            reqReasoningEffort = undefined;
+            continue;
+          }
+          if (reqMaxTokens !== undefined && /max_tokens|max_completion_tokens|valid range|too large|must be <=/i.test(msg)) {
+            const rangeMatch = msg.match(/\[\s*1\s*,\s*(\d+)\s*\]/) || msg.match(/<=\s*(\d+)/);
+            const cap = rangeMatch ? Number(rangeMatch[1]) : NaN;
+            const nextMaxTokens =
+              Number.isFinite(cap) && cap >= 256 && cap < reqMaxTokens
+                ? cap
+                : reqMaxTokens > 4096
+                  ? 4096
+                  : undefined;
+            if (nextMaxTokens !== reqMaxTokens) {
+              this.logDiagnostic({
+                event: 'chat_param_retry',
+                role,
+                model: resolved.model,
+                endpoint,
+                status: 400,
+                durationMs: Date.now() - attemptStartedAt,
+                hasImages,
+                maxTokens: reqMaxTokens,
+                reasoningEffort: reqReasoningEffort,
+                error: msg,
+              });
+              reqMaxTokens = nextMaxTokens;
+              continue;
+            }
+          }
+        }
+
         this.logDiagnostic({
           event: 'chat_http_error',
           role,
           model: resolved.model,
           endpoint,
-          status: statusMatch ? Number(statusMatch[1]) : undefined,
-          durationMs: Date.now() - startedAt,
+          status: statusCode,
+          durationMs: Date.now() - attemptStartedAt,
           hasImages,
-          maxTokens,
+          maxTokens: reqMaxTokens,
+          reasoningEffort: reqReasoningEffort,
           error: msg,
         });
+        throw err;
       }
-      throw err;
-    }
 
-    let extracted: ExtractedChatResponse;
-    try {
-      extracted = extractChatResponse(raw);
-    } catch (err) {
+      let extracted: ExtractedChatResponse;
+      try {
+        extracted = extractChatResponse(raw);
+      } catch (err) {
+        this.logDiagnostic({
+          event: 'chat_invalid_envelope',
+          role,
+          model: resolved.model,
+          endpoint,
+          status: 200,
+          durationMs: Date.now() - attemptStartedAt,
+          hasImages,
+          maxTokens: reqMaxTokens,
+          reasoningEffort: reqReasoningEffort,
+          error: (err as Error).message,
+          rawPreview: raw.slice(0, 800),
+        });
+        throw err;
+      }
+
+      const { content, reasoning, finishReason } = extracted;
+      if (!content.trim()) {
+        if (attempt === 0 && finishReason === 'length' && reasoning.trim()) {
+          if (reqMaxTokens !== undefined) {
+            this.logDiagnostic({
+              event: 'chat_empty_retry',
+              role,
+              model: resolved.model,
+              endpoint,
+              status: 200,
+              durationMs: Date.now() - attemptStartedAt,
+              finishReason,
+              hasImages,
+              maxTokens: reqMaxTokens,
+              reasoningEffort: reqReasoningEffort,
+              contentLen: 0,
+              reasoningLen: reasoning.length,
+              rawPreview: reasoning.slice(0, 800),
+            });
+            reqMaxTokens = undefined;
+            if (isDsEndpoint && isDsFlash) {
+              reqReasoningEffort = reqReasoningEffort === 'low' ? 'none' : 'low';
+            }
+            continue;
+          }
+          if (isDsEndpoint && isDsFlash && reqReasoningEffort !== 'none') {
+            this.logDiagnostic({
+              event: 'chat_empty_retry',
+              role,
+              model: resolved.model,
+              endpoint,
+              status: 200,
+              durationMs: Date.now() - attemptStartedAt,
+              finishReason,
+              hasImages,
+              maxTokens: reqMaxTokens,
+              reasoningEffort: reqReasoningEffort,
+              contentLen: 0,
+              reasoningLen: reasoning.length,
+              rawPreview: reasoning.slice(0, 800),
+            });
+            reqReasoningEffort = 'none';
+            continue;
+          }
+        }
+
+        this.logDiagnostic({
+          event: 'chat_empty',
+          role,
+          model: resolved.model,
+          endpoint,
+          status: 200,
+          durationMs: Date.now() - attemptStartedAt,
+          finishReason,
+          hasImages,
+          maxTokens: reqMaxTokens,
+          reasoningEffort: reqReasoningEffort,
+          contentLen: 0,
+          reasoningLen: reasoning.length,
+          rawPreview: (reasoning || raw).slice(0, 800),
+        });
+        if (reasoning.trim()) {
+          throw new AppError(
+            'AI_FORMAT',
+            finishReason === 'length'
+              ? '模型深度思考耗尽了输出上限（finish_reason=length），正文字段为空；建议在设置中切换非深度思考模型或减少单次图片内容后重试'
+              : '模型仅返回了思考过程而正文为空；建议在设置中切换非深度思考模型或查看 AI 诊断日志',
+          );
+        }
+        if (finishReason === 'content_filter') {
+          throw new AppError('AI_FORMAT', '模型触发内容安全过滤，返回内容为空');
+        }
+        throw new AppError('AI_FORMAT', '模型返回了空内容，请检查模型配置或在「设置 → AI 模型」中查看 AI 诊断日志');
+      }
+
       this.logDiagnostic({
-        event: 'chat_invalid_envelope',
+        event: 'chat_ok',
         role,
         model: resolved.model,
         endpoint,
         status: 200,
-        durationMs: Date.now() - startedAt,
-        hasImages,
-        maxTokens,
-        error: (err as Error).message,
-        rawPreview: raw.slice(0, 800),
-      });
-      throw err;
-    }
-
-    const { content, reasoning, finishReason } = extracted;
-    if (!content.trim()) {
-      this.logDiagnostic({
-        event: 'chat_empty',
-        role,
-        model: resolved.model,
-        endpoint,
-        status: 200,
-        durationMs: Date.now() - startedAt,
+        durationMs: Date.now() - attemptStartedAt,
         finishReason,
         hasImages,
-        maxTokens,
-        contentLen: 0,
+        maxTokens: reqMaxTokens,
+        reasoningEffort: reqReasoningEffort,
+        contentLen: content.length,
         reasoningLen: reasoning.length,
-        rawPreview: (reasoning || raw).slice(0, 800),
       });
-      if (reasoning.trim()) {
-        throw new AppError(
-          'AI_FORMAT',
-          finishReason === 'length'
-            ? '模型深度思考耗尽了输出上限（finish_reason=length），正文字段为空；建议在设置中切换非深度思考模型或减少单次图片内容后重试'
-            : '模型仅返回了思考过程而正文为空；建议在设置中切换非深度思考模型或查看 AI 诊断日志',
-        );
-      }
-      if (finishReason === 'content_filter') {
-        throw new AppError('AI_FORMAT', '模型触发内容安全过滤，返回内容为空');
-      }
-      throw new AppError('AI_FORMAT', '模型返回了空内容，请检查模型配置或在「设置 → AI 模型」中查看 AI 诊断日志');
+      return content;
     }
 
-    this.logDiagnostic({
-      event: 'chat_ok',
-      role,
-      model: resolved.model,
-      endpoint,
-      status: 200,
-      durationMs: Date.now() - startedAt,
-      finishReason,
-      hasImages,
-      maxTokens,
-      contentLen: content.length,
-      reasoningLen: reasoning.length,
-    });
-    return content;
+    throw new AppError('AI_FORMAT', '模型返回了空内容，请查看 AI 诊断日志');
   }
 
   async runOcr(imageDataUrl: string, signal?: AbortSignal): Promise<string | null> {
@@ -491,31 +633,40 @@ export class MainAiProxy implements AiGateway {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (o.key) headers.Authorization = `Bearer ${o.key}`;
       const startedAt = Date.now();
+      const isDsEndpoint = isDeepSeekEndpoint(endpoint);
+      const isDsFlash = isDeepSeekFlashModel(o.model);
+      const isReasoning = isLikelyReasoningModel(o.model);
+      const ocrBody: Record<string, unknown> = {
+        model: o.model,
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
+          },
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
+              { type: 'image_url', image_url: { url: imageDataUrl } },
+            ],
+          },
+        ],
+      };
+      if (!(isDsEndpoint && isReasoning)) {
+        ocrBody.max_tokens = isReasoning ? 16384 : 4096;
+      }
+      if (isDsEndpoint && isDsFlash) {
+        ocrBody.reasoning_effort = 'none';
+      }
       try {
         const response = await fetch(endpoint, {
           method: 'POST',
           headers,
           signal,
-          body: JSON.stringify({
-            model: o.model,
-            stream: false,
-            max_tokens: 2048,
-            temperature: 0,
-            messages: [
-              {
-                role: 'system',
-                content:
-                  '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
-              },
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
-                  { type: 'image_url', image_url: { url: imageDataUrl } },
-                ],
-              },
-            ],
-          }),
+          body: JSON.stringify(ocrBody),
         });
         const raw = await readBoundedText(response, 2 * 1024 * 1024);
         const extracted = extractChatResponse(raw);

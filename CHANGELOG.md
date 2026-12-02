@@ -4,6 +4,19 @@
 
 ---
 
+## 1.4.5 修复 deepseek-flash 等深度思考视觉模型识图超限与分值冲突空正文 · 2026-12-03
+
+基于实机 `ai-diagnostics.log` 定位并彻底解决 `deepseek-flash` 等默认开启深度思考的视觉模型在参考答案拆点与学生答卷盲识图时因思考过程耗尽输出配额导致的 `finish_reason=length` 空正文报错：
+
+- **深度思考模型自适应配额与自愈重试**（[ai-proxy.ts](src/main/ai-proxy.ts)、[ai-engine.ts](src/shared/ai-engine.ts)）：
+  - 识别到 `deepseek-flash` / 深度思考模型访问 DeepSeek 官方接口时，自动**省略低额 `max_tokens`**（改为使用服务端 64K 思考上限）并下传 `reasoning_effort: "low"`，避免 `3072 / 4096` 上限将模型截断在推理中途；其他接口上的已知思考模型自动抬升至 `>= 16384`，常规视觉与判分请求提升至 `8192`。
+  - 新增**单次自愈重试**（绝不死循环）：任意模型首次若遇到 `finish_reason="length"` 且正文为空，自动去掉 `max_tokens`（DeepSeek Flash 进一步切换 `reasoning_effort="none"`）重试一次；若非深度思考网关以 HTTP 400 拒绝 `max_tokens` 或 `reasoning_effort` 参数，自动解析上限值或裁剪兼容字段后重试一次，并在 `ai-diagnostics.log` 记录 `chat_empty_retry` / `chat_param_retry`。
+- **消除未填满分默认值误导与冗余推理提示**（[ZhixueRubricCard.tsx](src/renderer/features/zhixue/ZhixueRubricCard.tsx)、[GradingItemModal.tsx](src/renderer/features/grading/GradingItemModal.tsx)、[ai-engine.ts](src/shared/ai-engine.ts)）：
+  - 未显式填写或未从网页爬取得分选项前，不再将占位默认值 `6` 分（智学网快速细则）或 `10` 分（新建细则默认模板）作为 `totalScoreHint` 传给模型，杜绝“图里是 7 分而提示写 6 分”引发模型反复内耗推理。
+  - 在参考答案拆点与盲识图系统提示中补充防纠结约束：以图片/原文标注为准、看不清处直接标 `[模糊]` 并简洁输出纯 JSON。
+
+---
+
 ## 1.4.4 AI 拆点 JSON 容错增强、深度思考模型兼容与本地 AI 诊断日志 · 2026-12-03
 
 全面解决参考答案「AI 一键拆得分点」在真实理科公式、深度思考（Thinking/Reasoning）模型与代理网关场景下的 `模型未返回有效的 JSON 结构` 问题，并补齐本地脱敏 AI 诊断日志：
