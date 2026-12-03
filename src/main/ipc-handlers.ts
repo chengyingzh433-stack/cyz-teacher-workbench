@@ -1,7 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron';
-import { breakdownReferenceAnswer, runBlindScanStage, runScoringStage } from '../shared/ai-engine';
+import {
+  type AiProgressEvent,
+  breakdownReferenceAnswer,
+  runBlindScanStage,
+  runScoringStage,
+} from '../shared/ai-engine';
 import { inferMapping } from '../shared/gradebook/recognize';
 import { parseGradeWorkbook } from '../shared/gradebook/workbook';
 import { buildExamCsv, buildExamHtmlReport } from '../shared/gradebook/export';
@@ -262,19 +267,62 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('ai:getConfig', wrap(() => keychain.getView()));
   ipcMain.handle('ai:saveConfig', wrap((input) => keychain.save(input)));
   ipcMain.handle('ai:clearKeys', wrap(() => keychain.clearAllKeys()));
+  const activeAiControllers = new Set<AbortController>();
+  const emitAiProgress = (ev: AiProgressEvent) => {
+    try {
+      const win = getWindow();
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('ai:progress', ev);
+      }
+    } catch {
+      // Ignore disposed window during shutdown.
+    }
+  };
+  const runTrackedAi = async <T>(
+    fn: (signal: AbortSignal, onProgress: (ev: AiProgressEvent) => void) => Promise<T>,
+  ): Promise<T> => {
+    const controller = new AbortController();
+    activeAiControllers.add(controller);
+    try {
+      return await fn(controller.signal, emitAiProgress);
+    } finally {
+      activeAiControllers.delete(controller);
+    }
+  };
+
   ipcMain.handle('ai:listModels', wrap((p) => aiProxy.listModels(p)));
+  ipcMain.handle(
+    'ai:cancelActive',
+    wrap(() => {
+      for (const controller of activeAiControllers) {
+        controller.abort();
+      }
+      activeAiControllers.clear();
+    }),
+  );
   ipcMain.handle(
     'ai:breakdownReference',
     wrap((p) =>
-      breakdownReferenceAnswer(aiProxy, {
-        prompt: p.prompt,
-        referenceAnswer: p.referenceAnswer,
-        referenceImages: p.referenceImageDataUrls,
-        totalScoreHint: p.totalScoreHint,
-      }),
+      runTrackedAi((signal, onProgress) =>
+        breakdownReferenceAnswer(
+          aiProxy,
+          {
+            prompt: p.prompt,
+            questionImages: p.questionImageDataUrls || [],
+            referenceAnswer: p.referenceAnswer,
+            referenceImages: p.referenceImageDataUrls,
+            totalScoreHint: p.totalScoreHint,
+            onProgress,
+          },
+          signal,
+        ),
+      ),
     ),
   );
-  ipcMain.handle('ai:runBlindScan', wrap((p) => runBlindScanStage(aiProxy, p)));
+  ipcMain.handle(
+    'ai:runBlindScan',
+    wrap((p) => runTrackedAi((signal, onProgress) => runBlindScanStage(aiProxy, { ...p, onProgress }, signal))),
+  );
   ipcMain.handle(
     'ai:runScoring',
     wrap((p) => {
@@ -284,13 +332,20 @@ export function registerIpcHandlers(deps: {
           ? gradingRepo.getRubricById(db(), p.rubricId)
           : null;
       if (!rubric) throw new Error('请先配置本题评分细则再执行 AI 判分');
-      return runScoringStage(aiProxy, {
-        scan: p.scan,
-        scanText: p.scanText,
-        rubric,
-        itemPrompt: p.itemPrompt,
-        threshold: p.threshold,
-      });
+      return runTrackedAi((signal, onProgress) =>
+        runScoringStage(
+          aiProxy,
+          {
+            scan: p.scan,
+            scanText: p.scanText,
+            rubric,
+            itemPrompt: p.itemPrompt,
+            threshold: p.threshold,
+            onProgress,
+          },
+          signal,
+        ),
+      );
     }),
   );
   ipcMain.handle('ai:chatExamTutor', wrap((p) => aiProxy.chatExamTutor(db(), p)));
@@ -401,9 +456,12 @@ export function registerIpcHandlers(deps: {
   ipcMain.handle('zhixue:captureRegion', wrap((rect) => zhixue.captureRegion(rect)));
   ipcMain.handle('zhixue:getSiteProfile', wrap((url) => zhixue.getSiteProfile(url)));
   ipcMain.handle('zhixue:saveSiteProfile', wrap((patch) => zhixue.saveSiteProfile(patch)));
-  ipcMain.handle('zhixue:pickRegion', wrap(() => zhixue.pickRegion()));
+  ipcMain.handle('zhixue:pickRegion', wrap((kind) => zhixue.pickRegion(kind)));
   ipcMain.handle('zhixue:cancelPickRegion', wrap(() => zhixue.cancelPickRegion()));
-  ipcMain.handle('zhixue:setRoiHighlight', wrap((rect, visible) => zhixue.setRoiHighlight(rect, visible)));
+  ipcMain.handle(
+    'zhixue:setRoiHighlight',
+    wrap((rect, visible, scoreRect) => zhixue.setRoiHighlight(rect, visible, scoreRect)),
+  );
   ipcMain.handle('zhixue:crawlControls', wrap((hints) => zhixue.crawlControls(hints)));
   ipcMain.handle('zhixue:pickElement', wrap((role) => zhixue.pickElement(role)));
   ipcMain.handle('zhixue:cancelPickElement', wrap(() => zhixue.cancelPickElement()));

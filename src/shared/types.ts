@@ -528,6 +528,7 @@ export interface ZhixueCrawledControls {
 export interface ZhixueSiteProfile {
   origin: string;
   roi: ZhixueRoiRect | null;
+  scoreRoi?: ZhixueRoiRect | null;
   scoreGroupSelector?: string;
   scoreGroupFrameUrl?: string;
   submitSelector?: string;

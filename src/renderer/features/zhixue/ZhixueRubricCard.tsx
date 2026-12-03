@@ -1,8 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ClipboardPaste, ImagePlus, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ClipboardPaste,
+  FileText,
+  ImagePlus,
+  Loader2,
+  Plus,
+  Sparkles,
+  Tag,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { ExamDetail, ExamSummary, Rubric } from '../../../shared/types';
 import { formatScore, parsePoints } from '../../../shared/score-policy';
-import { appendUniqueDataUrls, filesToAppendedDataUrls, pickImageFilesFromDataTransfer } from '../../components/ui/clipboardImages';
+import {
+  appendUniqueDataUrls,
+  filesToAppendedDataUrls,
+  pickImageFilesFromDataTransfer,
+} from '../../components/ui/clipboardImages';
 import { Badge, Button, Input, Select, Textarea } from '../../components/ui/primitives';
 
 export interface QuickCriterionDraft {
@@ -17,584 +37,1014 @@ export interface ActiveZhixueRubric {
   rubric: Rubric | null;
   rubricId?: string;
   prompt: string;
+  knowledgePoints?: string[];
   summary: string;
+}
+
+function safeParsePoints(val: string, fallback = 0): number {
+  try {
+    return parsePoints(val);
+  } catch {
+    return fallback;
+  }
 }
 
 export function ZhixueRubricCard({
   exams,
   inferredMax,
   inferredStep,
+  guidedStep,
+  onRequestStep,
+  onDoneSetup,
   onChange,
   onNotify,
 }: {
   exams: ExamSummary[];
   inferredMax: number | null;
   inferredStep: number | null;
+  guidedStep?: 3 | 4;
+  onRequestStep?: (step: 1 | 2 | 3 | 4) => void;
+  onDoneSetup?: () => void;
   onChange: (active: ActiveZhixueRubric) => void;
   onNotify: (msg: string, tone?: 'ok' | 'err') => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const [source, setSource] = useState<'quick' | 'exam'>('quick');
 
-  // Quick inline rubric (works immediately without creating an ExamCenter exam)
+  // Step 3 inputs: Original Question (原题) + Reference Answer (参考答案)
   const [prompt, setPrompt] = useState('');
+  const [questionImages, setQuestionImages] = useState<string[]>([]);
+  const [questionDragging, setQuestionDragging] = useState(false);
+
   const [refAnswer, setRefAnswer] = useState('');
   const [refImages, setRefImages] = useState<string[]>([]);
-  const [expandImageIdx, setExpandImageIdx] = useState<number | null>(null);
   const [draggingImg, setDraggingImg] = useState(false);
+
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [maxScore, setMaxScore] = useState('6');
   const [maxScoreExplicit, setMaxScoreExplicit] = useState(false);
   const [stepScore, setStepScore] = useState('1');
+
+  // Step 4 outputs: Extracted Knowledge Points + Scoring Criteria
+  const [knowledgePoints, setKnowledgePoints] = useState<string[]>([]);
+  const [newKpInput, setNewKpInput] = useState('');
   const [criteria, setCriteria] = useState<QuickCriterionDraft[]>([]);
   const [breakingDown, setBreakingDown] = useState(false);
+  const [breakdownStartedAt, setBreakdownStartedAt] = useState<number | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [progressDetail, setProgressDetail] = useState('');
+  const [breakdownError, setBreakdownError] = useState<string | null>(null);
+
+  const questionFileRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Optional binding to existing ExamCenter rubric
+  // ExamCenter import mode
   const [examId, setExamId] = useState(exams[0]?.id || '');
   const [examDetail, setExamDetail] = useState<ExamDetail | null>(null);
   const [itemId, setItemId] = useState('');
+
+  // Auto-sync maxScore / stepScore from crawled webpage score controls unless teacher manually edited
+  useEffect(() => {
+    if (!maxScoreExplicit && inferredMax !== null && inferredMax > 0) {
+      setMaxScore(String(inferredMax));
+    }
+    if (!maxScoreExplicit && inferredStep !== null && inferredStep > 0) {
+      setStepScore(String(inferredStep));
+    }
+  }, [inferredMax, inferredStep, maxScoreExplicit]);
+
+  // Live timer while AI breakdown is running
+  useEffect(() => {
+    if (!breakingDown || !breakdownStartedAt) {
+      setElapsedSec(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - breakdownStartedAt) / 1000)));
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [breakingDown, breakdownStartedAt]);
+
+  // Subscribe to backend AI progress stream for immediate visibility into model stage/error
+  useEffect(() => {
+    if (!breakingDown) return;
+    const unsubscribe = window.workbenchApi.ai.onProgress((ev) => {
+      if (ev.op !== 'breakdown') return;
+      if (ev.detail) setProgressDetail(ev.detail);
+      if (ev.status === 'error' && ev.detail) {
+        setBreakdownError(ev.detail);
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, [breakingDown]);
+
+  // Keep exam selection valid when exams list updates
+  useEffect(() => {
+    if (exams.length && !exams.some((e) => e.id === examId)) {
+      setExamId(exams[0].id);
+    }
+  }, [exams, examId]);
 
   useEffect(() => {
     if (source !== 'exam' || !examId) {
       setExamDetail(null);
       return;
     }
-    window.workbenchApi.exams.getDetail(examId).then((d) => {
-      setExamDetail(d);
-      if (d.gradingItems[0]) setItemId(d.gradingItems[0].id);
-      else setItemId('');
-    });
+    let cancelled = false;
+    window.workbenchApi.exams
+      .getDetail(examId)
+      .then((d) => {
+        if (cancelled) return;
+        setExamDetail(d);
+        const firstWithRubric = d.gradingItems.find((g) => g.rubric) || d.gradingItems[0];
+        setItemId(firstWithRubric?.id || '');
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setBreakdownError(err instanceof Error ? err.message : String(err));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [source, examId]);
 
-  const activeExamItem = examDetail?.gradingItems.find((i) => i.id === itemId) || null;
-
-  const hasQuickContent = Boolean(
-    refAnswer.trim() || refImages.length > 0 || criteria.length > 0 || prompt.trim(),
+  const activeExamItem = useMemo(
+    () => examDetail?.gradingItems.find((g) => g.id === itemId) || null,
+    [examDetail, itemId],
   );
 
-  // Build valid inline Rubric from quick settings
-  const quickRubric = useMemo<Rubric | null>(() => {
-    const parseSafeUnits = (val: string, fallback: number) => {
-      try {
-        const u = parsePoints(val);
-        return u > 0 ? u : fallback;
-      } catch {
-        return fallback;
-      }
-    };
-    const fallbackMax = parseSafeUnits(maxScore, 600);
-    const fallbackStep = Math.min(fallbackMax, parseSafeUnits(stepScore, 100));
-
-    if (criteria.length > 0) {
-      const built = criteria
-        .map((c, idx) => {
-          const maxU = parseSafeUnits(c.maxScore, 100);
-          const stepU = Math.min(maxU, parseSafeUnits(c.stepScore, fallbackStep));
-          return {
-            id: c.id || `quick-c-${idx + 1}`,
-            scoringUnitId: 'quick-u1',
-            description: c.description.trim() || `得分点 ${idx + 1}`,
-            maxUnits: maxU,
-            stepUnits: stepU,
-            exclusiveGroup: null,
-          };
-        })
-        .filter((c) => c.maxUnits > 0);
-      if (built.length) {
-        return {
-          id: 'zhixue-inline-rubric',
-          itemId: 'zhixue-inline-item',
-          version: 1,
-          referenceAnswer: refAnswer.trim(),
-          frozenAt: new Date().toISOString(),
-          criteria: built,
-          createdAt: new Date().toISOString(),
-        };
-      }
-    }
-
-    // Require actual reference answer / images / prompt / criteria before marking rubric ready
-    if (!refAnswer.trim() && refImages.length === 0 && !prompt.trim()) return null;
+  const builtQuickRubric = useMemo<Rubric | null>(() => {
+    if (!criteria.length) return null;
+    const parsedCriteria = criteria
+      .filter((c) => c.description.trim())
+      .map((c, idx) => ({
+        id: c.id || `c-${idx + 1}`,
+        scoringUnitId: 'u-zhixue',
+        description: c.description.trim(),
+        maxUnits: Math.max(0, safeParsePoints(c.maxScore, 0)),
+        stepUnits: Math.max(50, safeParsePoints(c.stepScore, safeParsePoints(stepScore, 100)) || 100),
+        exclusiveGroup: null,
+      }));
+    if (!parsedCriteria.length) return null;
     return {
-      id: 'zhixue-inline-rubric',
-      itemId: 'zhixue-inline-item',
+      id: 'zhixue-quick-rubric',
+      itemId: 'zhixue-quick-item',
       version: 1,
       referenceAnswer: refAnswer.trim(),
-      frozenAt: new Date().toISOString(),
-      criteria: [
-        {
-          id: 'quick-c-all',
-          scoringUnitId: 'quick-u1',
-          description: refAnswer.trim()
-            ? `对照参考答案整体按步长给分（满分 ${formatScore(fallbackMax)} 分）`
-            : `根据本题作答完整性与物理正确性给分（满分 ${formatScore(fallbackMax)} 分）`,
-          maxUnits: fallbackMax,
-          stepUnits: fallbackStep,
-          exclusiveGroup: null,
-        },
-      ],
-      createdAt: new Date().toISOString(),
+      frozenAt: null,
+      createdAt: '',
+      criteria: parsedCriteria,
     };
-  }, [criteria, maxScore, stepScore, refAnswer, refImages.length, prompt]);
+  }, [criteria, refAnswer, stepScore]);
+
+  const totalCriteriaUnits = useMemo(
+    () => (builtQuickRubric ? builtQuickRubric.criteria.reduce((s, c) => s + c.maxUnits, 0) : 0),
+    [builtQuickRubric],
+  );
 
   const activeState = useMemo<ActiveZhixueRubric>(() => {
     if (source === 'exam') {
-      if (activeExamItem?.rubric) {
-        return {
-          source: 'exam',
-          rubric: activeExamItem.rubric,
-          rubricId: activeExamItem.rubric.id,
-          prompt: activeExamItem.prompt,
-          summary: `复用：第 ${activeExamItem.label} 题（满分 ${formatScore(activeExamItem.maxUnits)} 分）`,
-        };
-      }
       return {
         source: 'exam',
-        rubric: null,
-        prompt: '',
-        summary: '未选择考试中心细则',
+        rubric: activeExamItem?.rubric || null,
+        rubricId: activeExamItem?.rubric?.id,
+        prompt: activeExamItem?.prompt || '',
+        knowledgePoints: [],
+        summary: activeExamItem
+          ? `${examDetail?.exam.title || '考试'} · ${activeExamItem.label}（${formatScore(activeExamItem.maxUnits)}分）`
+          : '未从考试中心选择题目',
       };
     }
-    const totalU = quickRubric ? quickRubric.criteria.reduce((s, c) => s + c.maxUnits, 0) : 0;
-    const ptsCount = quickRubric?.criteria.length || 0;
+
+    const kpSummary = knowledgePoints.length ? ` · ${knowledgePoints.length}个考点` : '';
+    const summary = builtQuickRubric
+      ? `${builtQuickRubric.criteria.length}个得分点 · 满分${formatScore(totalCriteriaUnits)}分${kpSummary}`
+      : questionImages.length || refImages.length || refAnswer.trim() || prompt.trim()
+        ? '已传题/答案 · 待识别考点与拆点'
+        : '待填答案';
+
     return {
       source: 'quick',
-      rubric: quickRubric,
-      prompt: prompt.trim(),
-      summary: quickRubric
-        ? `现场细则 · 满分 ${formatScore(totalU)} 分 · ${criteria.length ? `${ptsCount} 个得分点` : '综合按步长给分'}`
-        : '粘贴答案文字或答案截图自动拆点',
+      rubric: builtQuickRubric,
+      prompt: [
+        prompt.trim(),
+        knowledgePoints.length ? `核心考点：${knowledgePoints.join('、')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      knowledgePoints,
+      summary,
     };
-  }, [source, activeExamItem, quickRubric, prompt, criteria.length]);
+  }, [source, activeExamItem, examDetail, builtQuickRubric, totalCriteriaUnits, knowledgePoints, questionImages.length, refImages.length, refAnswer, prompt]);
 
   useEffect(() => {
     onChange(activeState);
   }, [activeState, onChange]);
 
-  async function handleAiBreakdown(imagesOverride?: string[]) {
-    const useImages = imagesOverride ?? refImages;
-    if (!refAnswer.trim() && !prompt.trim() && !useImages.length) {
-      onNotify('请先粘贴参考答案文字或截图图片，再使用 AI 一键拆得分点', 'err');
+  async function ingestImages(target: 'question' | 'ref', incomingDataUrls: string[]) {
+    if (!incomingDataUrls.length) return;
+    setBreakdownError(null);
+    if (target === 'question') {
+      setQuestionImages((prev) => appendUniqueDataUrls(prev, incomingDataUrls, 4));
+      onNotify(`已添加 ${incomingDataUrls.length} 张原题图片`);
+    } else {
+      setRefImages((prev) => appendUniqueDataUrls(prev, incomingDataUrls, 4));
+      onNotify(`已添加 ${incomingDataUrls.length} 张参考答案图片`);
+    }
+  }
+
+  async function handlePasteClipboardButton(target: 'question' | 'ref') {
+    setBreakdownError(null);
+    try {
+      if (navigator.clipboard && 'read' in navigator.clipboard) {
+        const items = await navigator.clipboard.read();
+        const files: File[] = [];
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            files.push(new File([blob], `clipboard-${Date.now()}.png`, { type: imgType }));
+          }
+        }
+        if (files.length) {
+          const urls = await filesToAppendedDataUrls([], files, 4);
+          await ingestImages(target, urls);
+          return;
+        }
+      }
+      const txt = await navigator.clipboard.readText();
+      if (txt.trim()) {
+        if (target === 'question') {
+          setPrompt((prev) => (prev.trim() ? `${prev.trim()}\n${txt.trim()}` : txt.trim()));
+          onNotify('已从剪贴板粘贴原题文字');
+        } else {
+          setRefAnswer((prev) => (prev.trim() ? `${prev.trim()}\n${txt.trim()}` : txt.trim()));
+          onNotify('已从剪贴板粘贴参考答案文字');
+        }
+        return;
+      }
+      const msg = '剪贴板里没有图片或文字，请先截图或复制后重试';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '读取剪贴板失败，请直接在输入框内按 Ctrl+V / Cmd+V 粘贴';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
+    }
+  }
+
+  function handleZonePaste(target: 'question' | 'ref', e: React.ClipboardEvent) {
+    const files = pickImageFilesFromDataTransfer(e.clipboardData, 4);
+    if (!files.length) return;
+    e.preventDefault();
+    filesToAppendedDataUrls([], files, 4)
+      .then((urls) => ingestImages(target, urls))
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '粘贴图片失败';
+        setBreakdownError(msg);
+        onNotify(msg, 'err');
+      });
+  }
+
+  function handleZoneDrop(target: 'question' | 'ref', e: React.DragEvent) {
+    e.preventDefault();
+    if (target === 'question') setQuestionDragging(false);
+    else setDraggingImg(false);
+    const files = pickImageFilesFromDataTransfer(e.dataTransfer, 4);
+    if (!files.length) {
+      const msg = '拖入的文件中没有图片（支持 PNG / JPG / WebP）';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
       return;
     }
+    filesToAppendedDataUrls([], files, 4)
+      .then((urls) => ingestImages(target, urls))
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : '读取拖入图片失败';
+        setBreakdownError(msg);
+        onNotify(msg, 'err');
+      });
+  }
+
+  async function handleAiBreakdown(overrides?: { qImgs?: string[]; rImgs?: string[] }) {
+    const qImgs = overrides?.qImgs ?? questionImages;
+    const rImgs = overrides?.rImgs ?? refImages;
+    const hasInput = Boolean(prompt.trim() || qImgs.length || refAnswer.trim() || rImgs.length);
+    if (!hasInput) {
+      const msg = '请先输入或上传至少一项「原题」或「参考答案」（文字、截图或拍照均可）';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
+
+    setBreakdownError(null);
+    setProgressDetail('正在提交原题与参考答案给视觉/教研模型…');
+    if (guidedStep === 3) {
+      onRequestStep?.(4);
+    }
+
     setBreakingDown(true);
+    setBreakdownStartedAt(Date.now());
     try {
       const res = await window.workbenchApi.ai.breakdownReference({
         prompt: prompt.trim(),
+        questionImageDataUrls: qImgs,
         referenceAnswer: refAnswer.trim(),
-        referenceImageDataUrls: useImages,
-        totalScoreHint: maxScoreExplicit
-          ? maxScore.trim() || undefined
-          : inferredMax !== null
-            ? String(inferredMax)
-            : undefined,
+        referenceImageDataUrls: rImgs,
+        totalScoreHint: maxScore.trim() || undefined,
       });
-      if (res.referenceAnswer) setRefAnswer(res.referenceAnswer);
-      if (res.criteria.length) {
-        const nextCriteria = res.criteria.map((c, idx) => ({
-          id: `quick-c-${Date.now()}-${idx}`,
-          description: c.description,
-          maxScore: c.maxScore || '1',
-          stepScore: c.stepScore || stepScore || '1',
-        }));
-        setCriteria(nextCriteria);
 
-        // Sync maxScore & stepScore from extracted criteria
-        let sumUnits = 0;
-        let minStepUnits = Infinity;
-        const exclusiveGroupMax = new Map<string, number>();
-        for (const c of res.criteria) {
-          try {
-            const mU = parsePoints(c.maxScore || '0');
-            const stU = parsePoints(c.stepScore || '0');
-            if (c.exclusiveGroup) {
-              exclusiveGroupMax.set(
-                c.exclusiveGroup,
-                Math.max(exclusiveGroupMax.get(c.exclusiveGroup) || 0, mU),
-              );
-            } else {
-              sumUnits += mU;
-            }
-            if (stU > 0 && stU < minStepUnits) minStepUnits = stU;
-          } catch {
-            // ignore non-numeric edge
-          }
-        }
-        for (const v of exclusiveGroupMax.values()) sumUnits += v;
-        if (sumUnits > 0) setMaxScore(formatScore(sumUnits));
-        if (Number.isFinite(minStepUnits) && minStepUnits > 0) {
-          setStepScore(formatScore(minStepUnits));
-        }
-
-        onNotify(
-          `已${useImages.length ? '识图并' : ''}自动拆解 ${res.criteria.length} 个得分点${sumUnits > 0 ? `（总分 ${formatScore(sumUnits)} 分）` : ''}，可直接开批！`,
-        );
-      } else {
-        onNotify('AI 未返回有效得分点，请手动添加', 'err');
+      if (res.questionText?.trim() && !prompt.trim()) {
+        setPrompt(res.questionText.trim());
       }
-    } catch (e) {
-      onNotify((e as Error).message, 'err');
-    } finally {
-      setBreakingDown(false);
-    }
-  }
+      if (res.referenceAnswer?.trim()) {
+        setRefAnswer(res.referenceAnswer.trim());
+      }
+      if (Array.isArray(res.knowledgePoints)) {
+        setKnowledgePoints(
+          res.knowledgePoints.map((k) => k.trim()).filter(Boolean),
+        );
+      }
 
-  async function ingestImagesAndBreakdown(incomingDataUrls: string[]) {
-    const nextImgs = appendUniqueDataUrls(refImages, incomingDataUrls, 4);
-    setRefImages(nextImgs);
-    setSource('quick');
-    setExpanded(true);
-    await handleAiBreakdown(nextImgs);
-  }
+      const nextCriteria: QuickCriterionDraft[] = (res.criteria || []).map((c, idx) => ({
+        id: `c-${Date.now()}-${idx + 1}`,
+        description: c.description.trim(),
+        maxScore: String(c.maxScore || '1'),
+        stepScore: String(c.stepScore || stepScore || '1'),
+      }));
 
-  async function handlePasteClipboardButton() {
-    try {
-      const shot = await window.workbenchApi.readClipboardImage();
-      if (!shot) {
-        onNotify('剪贴板里没有图片（请先截图或右键复制答案图片）', 'err');
+      if (!nextCriteria.length) {
+        const msg = 'AI 未返回有效得分点清单，请补充更清晰的原题或参考答案后重试';
+        setBreakdownError(msg);
+        onNotify(msg, 'err');
         return;
       }
-      await ingestImagesAndBreakdown([shot.dataUrl]);
-    } catch (e) {
-      onNotify((e as Error).message || '读取剪贴板图片失败', 'err');
-    }
-  }
 
-  async function handleCardPaste(e: React.ClipboardEvent) {
-    const imgFiles = pickImageFilesFromDataTransfer(e.clipboardData, 4);
-    if (imgFiles.length > 0) {
-      e.preventDefault();
-      e.stopPropagation();
-      const nextImgs = await filesToAppendedDataUrls(refImages, imgFiles, 4);
-      setRefImages(nextImgs);
-      setSource('quick');
+      setCriteria(nextCriteria);
       setExpanded(true);
-      await handleAiBreakdown(nextImgs);
-      return;
-    }
-    const plain = e.clipboardData?.getData('text/plain') || '';
-    if (!plain.trim()) {
-      try {
-        const shot = await window.workbenchApi.readClipboardImage();
-        if (shot) {
-          e.preventDefault();
-          await ingestImagesAndBreakdown([shot.dataUrl]);
-        }
-      } catch {
-        // ignore
-      }
+      onNotify(
+        `AI 已识别 ${res.knowledgePoints?.length || 0} 个考点，并拆解出 ${nextCriteria.length} 个得分点`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBreakdownError(msg);
+      onNotify(`识别考点/拆点失败：${msg}`, 'err');
+    } finally {
+      setBreakingDown(false);
+      setBreakdownStartedAt(null);
     }
   }
 
-  async function handleCardDrop(e: React.DragEvent) {
-    const imgFiles = pickImageFilesFromDataTransfer(e.dataTransfer, 4);
-    if (!imgFiles.length) {
-      setDraggingImg(false);
+  function addKnowledgePoint() {
+    const clean = newKpInput.trim();
+    if (!clean) return;
+    if (!knowledgePoints.includes(clean)) {
+      setKnowledgePoints((prev) => [...prev, clean]);
+    }
+    setNewKpInput('');
+  }
+
+  function addBlankCriterion() {
+    setBreakdownError(null);
+    setCriteria((prev) => [
+      ...prev,
+      {
+        id: `c-${Date.now()}-${prev.length + 1}`,
+        description: '',
+        maxScore: '1',
+        stepScore: stepScore || '1',
+      },
+    ]);
+  }
+
+  function handleConfirmDoneSetup() {
+    if (source === 'quick' && (!builtQuickRubric || builtQuickRubric.criteria.length === 0)) {
+      const msg = '请先完成至少 1 条有效得分点配置，再进入批阅';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
       return;
     }
-    e.preventDefault();
-    e.stopPropagation();
-    setDraggingImg(false);
-    const nextImgs = await filesToAppendedDataUrls(refImages, imgFiles, 4);
-    setRefImages(nextImgs);
-    setSource('quick');
-    setExpanded(true);
-    await handleAiBreakdown(nextImgs);
+    if (source === 'exam' && !activeExamItem?.rubric) {
+      const msg = '当前所选考试题目尚无评分细则，请切换有细则的题目或使用「现场传题与答案」';
+      setBreakdownError(msg);
+      onNotify(msg, 'err');
+      return;
+    }
+    setBreakdownError(null);
+    onDoneSetup?.();
   }
+
+  const showStep3 = !guidedStep || guidedStep === 3;
+  const showStep4 = !guidedStep || guidedStep === 4;
+  const statusReady = Boolean(activeState.rubric && activeState.rubric.criteria.length > 0);
 
   return (
-    <div
-      onPaste={(e) => void handleCardPaste(e)}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDraggingImg(true);
-      }}
-      onDragLeave={() => setDraggingImg(false)}
-      onDrop={(e) => void handleCardDrop(e)}
-      className={`rounded-xl border bg-[var(--bg-canvas)] overflow-hidden shrink-0 transition-colors ${
-        draggingImg ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/25' : 'border-[var(--border-subtle)]'
-      }`}
-    >
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--bg-hover)]/60 cursor-pointer"
-      >
-        <div className="flex items-center gap-1.5 min-w-0">
-          {expanded ? (
-            <ChevronDown className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
-          ) : (
-            <ChevronRight className="w-3.5 h-3.5 text-[var(--ink-muted)] shrink-0" />
-          )}
-          <span className="text-xs font-semibold shrink-0">本题评分细则</span>
-          <span className="text-[11px] text-[var(--ink-muted)] truncate">{activeState.summary}</span>
-        </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span className="text-[11px] text-[var(--accent)] font-medium">
-            {expanded ? '收起' : '设答案/细则'}
-          </span>
-          <Badge tone={source === 'exam' ? (activeState.rubric ? 'ok' : 'warn') : hasQuickContent && activeState.rubric ? 'ok' : 'warn'}>
-            {source === 'exam' ? (activeState.rubric ? '已就绪' : '待配置') : hasQuickContent && activeState.rubric ? '已就绪' : '待填答案'}
-          </Badge>
-        </div>
-      </button>
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 flex flex-col gap-2">
+      {/* Compact Header (collapsible only in unguided legacy usage) */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        {!guidedStep ? (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="flex items-center gap-1.5 text-left"
+          >
+            {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">原题、参考答案与评分细则</span>
+          </button>
+        ) : (
+          <div className="flex items-center gap-1.5">
+            <FileText className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+              {guidedStep === 3 ? '第 3 步：上传原题与参考答案' : '第 4 步：AI 识别考点与得分点'}
+            </span>
+          </div>
+        )}
+        <Badge tone={statusReady ? 'ok' : breakdownError ? 'warn' : 'neutral'}>
+          {source === 'quick' && !statusReady ? '待填答案' : activeState.summary}
+        </Badge>
+      </div>
 
-      {expanded && (
-        <div className="px-3 pb-3 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col gap-2">
-          {/* Quick vs ExamCenter toggle */}
-          <div className="flex items-center gap-1 p-0.5 rounded-lg bg-[var(--bg-muted)]">
-            <button
-              type="button"
-              onClick={() => setSource('quick')}
-              className={`flex-1 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors ${
-                source === 'quick'
-                  ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-sm)]'
-                  : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              快速现场细则（即开即用）
-            </button>
-            <button
-              type="button"
-              onClick={() => setSource('exam')}
-              className={`flex-1 py-1 rounded-md text-[11.5px] font-medium cursor-pointer transition-colors ${
-                source === 'exam'
-                  ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-sm)]'
-                  : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              复用考试中心细则
-            </button>
+      {(expanded || guidedStep) && (
+        <div className="flex flex-col gap-2.5 pt-1 border-t border-[var(--border-subtle)]/60">
+          {/* Mode selector: Quick vs ExamCenter */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="inline-flex rounded-md bg-[var(--bg-surface)] p-0.5 border border-[var(--border-subtle)]">
+              <button
+                type="button"
+                onClick={() => {
+                  setSource('quick');
+                  setBreakdownError(null);
+                }}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  source === 'quick'
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                现场传题与答案
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSource('exam');
+                  setBreakdownError(null);
+                }}
+                className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  source === 'exam'
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                从考试中心导入
+              </button>
+            </div>
+
+            {source === 'quick' && showStep3 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
+                <span>本题满分</span>
+                <Input
+                  value={maxScore}
+                  onChange={(e) => {
+                    setMaxScoreExplicit(true);
+                    setMaxScore(e.target.value);
+                  }}
+                  className="w-12 h-6 px-1.5 text-[11px] text-center"
+                />
+                <span>步长</span>
+                <Input
+                  value={stepScore}
+                  onChange={(e) => {
+                    setMaxScoreExplicit(true);
+                    setStepScore(e.target.value);
+                  }}
+                  className="w-12 h-6 px-1.5 text-[11px] text-center"
+                />
+              </div>
+            )}
           </div>
 
-          {source === 'quick' ? (
+          {source === 'exam' ? (
             <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 flex-wrap">
-                <label className="flex-1 min-w-[90px] flex items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
-                  <span className="shrink-0 whitespace-nowrap">满分</span>
-                  <Input
-                    value={maxScore}
-                    onChange={(e) => {
-                      setMaxScore(e.target.value);
-                      setMaxScoreExplicit(true);
-                    }}
-                    className="h-7 text-xs tabular-nums"
-                  />
-                </label>
-                <label className="flex-1 min-w-[90px] flex items-center gap-1.5 text-[11.5px] text-[var(--ink-muted)]">
-                  <span className="shrink-0 whitespace-nowrap">步长</span>
-                  <Input
-                    value={stepScore}
-                    onChange={(e) => setStepScore(e.target.value)}
-                    className="h-7 text-xs tabular-nums"
-                  />
-                </label>
-                {inferredMax !== null && (
-                  <Button
-                    size="xs"
-                    variant="soft"
-                    className="shrink-0"
-                    title="从左侧网页探测到的得分选项自动填入满分与步长"
-                    onClick={() => {
-                      setMaxScore(String(inferredMax));
-                      setMaxScoreExplicit(true);
-                      if (inferredStep !== null) setStepScore(String(inferredStep));
-                      onNotify(`已同步网页分值：满分 ${inferredMax}，步长 ${inferredStep ?? 1}`);
-                    }}
-                  >
-                    同步满分({inferredMax})
-                  </Button>
-                )}
+              <div className="flex flex-col gap-1">
+                <label className="text-[11px] text-[var(--ink-secondary)]">选择考试</label>
+                <Select
+                  value={examId}
+                  onValueChange={setExamId}
+                  placeholder={exams.length ? '选择考试' : '暂无已建考试（请使用现场传题与答案）'}
+                  options={exams.map((e) => ({ value: e.id, label: e.title }))}
+                  disabled={!exams.length}
+                />
               </div>
-
-              <Input
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="题干/科目提示（选填，如：高二物理 动能定理计算题）"
-                className="h-7 text-xs"
-              />
-
-              <Textarea
-                value={refAnswer}
-                onChange={(e) => setRefAnswer(e.target.value)}
-                placeholder="粘贴参考答案文字，或直接 Ctrl/Cmd+V 粘贴（或拖入）答案截图自动识图拆点…"
-                className="min-h-[62px] text-xs"
-              />
-
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/*"
-                multiple
-                className="hidden"
-                onChange={async (e) => {
-                  const files = Array.from(e.target.files || []);
-                  e.target.value = '';
-                  if (!files.length) return;
-                  const nextImgs = await filesToAppendedDataUrls(refImages, files, 4);
-                  setRefImages(nextImgs);
-                  await handleAiBreakdown(nextImgs);
-                }}
-              />
-
-              {refImages.length > 0 && (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {refImages.map((url, idx) => (
-                      <div
-                        key={idx}
-                        className="relative group w-14 h-14 rounded-lg overflow-hidden border border-[var(--border-strong)] bg-[var(--bg-surface)] shrink-0"
-                      >
-                        <img
-                          src={url}
-                          alt={`参考答案图 ${idx + 1}`}
-                          onClick={() => setExpandImageIdx((cur) => (cur === idx ? null : idx))}
-                          title="点击放大/收起预览"
-                          className="w-full h-full object-cover cursor-pointer"
-                        />
-                        <button
-                          type="button"
-                          title="移除此图片"
-                          onClick={() => {
-                            setRefImages((prev) => prev.filter((_, i) => i !== idx));
-                            if (expandImageIdx === idx) setExpandImageIdx(null);
-                          }}
-                          className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center opacity-85 hover:opacity-100 cursor-pointer"
-                        >
-                          <X className="w-2.5 h-2.5" />
-                        </button>
-                      </div>
-                    ))}
+              {examDetail && (
+                <div className="flex flex-col gap-1">
+                  <label className="text-[11px] text-[var(--ink-secondary)]">选择题目与细则</label>
+                  <Select
+                    value={itemId}
+                    onValueChange={setItemId}
+                    placeholder="选择题目"
+                    options={examDetail.gradingItems.map((g) => ({
+                      value: g.id,
+                      label: `${g.label}（${formatScore(g.maxUnits)}分${g.rubric ? ' · 有细则' : ' · 无细则'}）`,
+                    }))}
+                  />
+                </div>
+              )}
+              {activeExamItem?.rubric && (
+                <div className="rounded bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-2 text-[11.5px] text-[var(--ink-secondary)] flex flex-col gap-1">
+                  <div className="font-medium text-[var(--ink-primary)]">
+                    已载入 {activeExamItem.rubric.criteria.length} 条评分细则：
                   </div>
-                  {expandImageIdx !== null && refImages[expandImageIdx] && (
-                    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1">
-                      <img
-                        src={refImages[expandImageIdx]}
-                        alt="参考答案大图预览"
-                        onClick={() => setExpandImageIdx(null)}
-                        className="w-full max-h-48 object-contain cursor-pointer rounded"
-                      />
+                  {activeExamItem.rubric.criteria.map((c, idx) => (
+                    <div key={c.id} className="flex items-center justify-between gap-2">
+                      <span className="truncate">{idx + 1}. {c.description}</span>
+                      <span className="font-mono shrink-0">{formatScore(c.maxUnits)}分</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {guidedStep && (
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  {guidedStep === 4 ? (
+                    <Button size="xs" variant="ghost" onClick={() => onRequestStep?.(3)}>
+                      <ArrowLeft className="w-3 h-3" /> 返回第 3 步
+                    </Button>
+                  ) : (
+                    <Button size="xs" variant="ghost" onClick={() => onRequestStep?.(2)}>
+                      <ArrowLeft className="w-3 h-3" /> 上一步
+                    </Button>
+                  )}
+                  <Button size="xs" variant="primary" onClick={handleConfirmDoneSetup}>
+                    使用此细则，进入批阅 <ArrowRight className="w-3 h-3" />
+                  </Button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2.5">
+              {/* STEP 3: Upload Original Question + Reference Answer */}
+              {showStep3 && (
+                <div className="flex flex-col gap-2.5">
+                  {/* Original Question block */}
+                  <div
+                    className={`rounded-md border p-2 transition-colors ${
+                      questionDragging
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]/30'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                    }`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setQuestionDragging(true);
+                    }}
+                    onDragLeave={() => setQuestionDragging(false)}
+                    onDrop={(e) => handleZoneDrop('question', e)}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 mb-1">
+                      <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
+                        A. 原题题干 / 原题图片
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => handlePasteClipboardButton('question')}
+                          title="粘贴剪贴板原题截图或文字"
+                        >
+                          <ClipboardPaste className="w-3 h-3" /> 粘贴
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => questionFileRef.current?.click()}
+                          title="从本地选择原题图片"
+                        >
+                          <ImagePlus className="w-3 h-3" /> 传原题图
+                        </Button>
+                        <input
+                          ref={questionFileRef}
+                          type="file"
+                          multiple
+                          accept="image/*"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const files = Array.from(e.target.files || []);
+                            e.target.value = '';
+                            if (!files.length) return;
+                            const urls = await filesToAppendedDataUrls([], files, 4);
+                            await ingestImages('question', urls);
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <Textarea
+                      value={prompt}
+                      onChange={(e) => {
+                        setPrompt(e.target.value);
+                        setBreakdownError(null);
+                      }}
+                      onPaste={(e) => handleZonePaste('question', e)}
+                      rows={2}
+                      placeholder="粘贴原题题干文字；或直接在此处 Ctrl+V / 拖拽原题截图（支持图文混合）"
+                      className="text-[12px]"
+                    />
+                    {questionImages.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                        {questionImages.map((src, idx) => (
+                          <div
+                            key={`${idx}-${src.slice(0, 24)}`}
+                            className="relative group w-14 h-14 rounded border border-[var(--border-subtle)] overflow-hidden bg-black/5"
+                          >
+                            <img
+                              src={src}
+                              alt={`原题图片 ${idx + 1}`}
+                              className="w-full h-full object-cover cursor-zoom-in"
+                              onClick={() => setLightboxImage(src)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setQuestionImages((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                              title="移除图片"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Reference Answer block */}
+                  <div
+                    className={`rounded-md border p-2 transition-colors ${
+                      draggingImg
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)]/30'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                    }`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDraggingImg(true);
+                    }}
+                    onDragLeave={() => setDraggingImg(false)}
+                    onDrop={(e) => handleZoneDrop('ref', e)}
+                  >
+                    <div className="flex items-center justify-between gap-1.5 mb-1">
+                      <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
+                        B. 参考答案 / 评分标准图片
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => handlePasteClipboardButton('ref')}
+                          title="粘贴剪贴板参考答案截图或文字"
+                        >
+                          <ClipboardPaste className="w-3 h-3" /> 粘贴
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => fileInputRef.current?.click()}
+                          title="从本地选择参考答案图片"
+                        >
+                          <ImagePlus className="w-3 h-3" /> 传答案图
+                        </Button>
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          accept="image/*"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const files = Array.from(e.target.files || []);
+                            e.target.value = '';
+                            if (!files.length) return;
+                            const urls = await filesToAppendedDataUrls([], files, 4);
+                            await ingestImages('ref', urls);
+                          }}
+                        />
+                      </div>
+                    </div>
+                    <Textarea
+                      value={refAnswer}
+                      onChange={(e) => {
+                        setRefAnswer(e.target.value);
+                        setBreakdownError(null);
+                      }}
+                      onPaste={(e) => handleZonePaste('ref', e)}
+                      rows={2}
+                      placeholder="粘贴参考答案文字或公式；或直接 Ctrl+V / 拖拽参考答案截图、手写答案照片"
+                      className="text-[12px]"
+                    />
+                    {refImages.length > 0 && (
+                      <div className="flex items-center gap-1.5 flex-wrap mt-1.5">
+                        {refImages.map((src, idx) => (
+                          <div
+                            key={`${idx}-${src.slice(0, 24)}`}
+                            className="relative group w-14 h-14 rounded border border-[var(--border-subtle)] overflow-hidden bg-black/5"
+                          >
+                            <img
+                              src={src}
+                              alt={`参考答案图片 ${idx + 1}`}
+                              className="w-full h-full object-cover cursor-zoom-in"
+                              onClick={() => setLightboxImage(src)}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRefImages((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/70 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                              title="移除图片"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {guidedStep === 3 && breakdownError && (
+                    <div className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-2.5 py-2 text-[11.5px] text-[var(--danger)] flex items-start gap-2">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <div className="flex-1">{breakdownError}</div>
+                    </div>
+                  )}
+
+                  {guidedStep === 3 && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <Button size="xs" variant="ghost" onClick={() => onRequestStep?.(2)}>
+                        <ArrowLeft className="w-3 h-3" /> 返回第 2 步
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        onClick={() => handleAiBreakdown()}
+                        disabled={breakingDown}
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        下一步：AI 识别考点并拆得分点 <ArrowRight className="w-3 h-3" />
+                      </Button>
                     </div>
                   )}
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-1 flex-wrap">
-                <div className="flex items-center gap-1 flex-wrap">
-                  <Button
-                    size="xs"
-                    variant="soft"
-                    disabled={breakingDown}
-                    onClick={() => void handlePasteClipboardButton()}
-                    title="直接读取系统剪贴板里的答案截图并自动 AI 识别拆点"
-                  >
-                    <ClipboardPaste className="w-3 h-3" /> 贴图拆点
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    disabled={breakingDown}
-                    onClick={() => fileInputRef.current?.click()}
-                    title="选择本地参考答案图片"
-                  >
-                    <ImagePlus className="w-3 h-3" /> 选图
-                  </Button>
-                  <Button
-                    size="xs"
-                    variant="soft"
-                    disabled={breakingDown}
-                    onClick={() => void handleAiBreakdown()}
-                  >
-                    <Sparkles className="w-3 h-3" />
-                    {breakingDown ? 'AI 识图拆点中…' : 'AI 拆得分点'}
-                  </Button>
-                </div>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() =>
-                    setCriteria((prev) => [
-                      ...prev,
-                      {
-                        id: `quick-c-${Date.now()}`,
-                        description: '',
-                        maxScore: stepScore || '2',
-                        stepScore: stepScore || '1',
-                      },
-                    ])
-                  }
-                >
-                  <Plus className="w-3 h-3" /> 手动加点
-                </Button>
-              </div>
-
-              {criteria.length > 0 && (
-                <div className="flex flex-col gap-1 max-h-32 overflow-y-auto pr-0.5">
-                  {criteria.map((c, idx) => (
-                    <div key={c.id} className="flex items-center gap-1">
-                      <span className="text-[10.5px] text-[var(--ink-muted)] w-4 shrink-0 tabular-nums">
-                        {idx + 1}.
-                      </span>
-                      <Input
-                        value={c.description}
-                        onChange={(e) =>
-                          setCriteria((prev) =>
-                            prev.map((row) =>
-                              row.id === c.id ? { ...row, description: e.target.value } : row,
-                            ),
-                          )
-                        }
-                        placeholder="得分点说明"
-                        className="h-6 text-[11px] flex-1"
-                      />
-                      <Input
-                        value={c.maxScore}
-                        onChange={(e) =>
-                          setCriteria((prev) =>
-                            prev.map((row) =>
-                              row.id === c.id ? { ...row, maxScore: e.target.value } : row,
-                            ),
-                          )
-                        }
-                        title="满分"
-                        className="h-6 text-[11px] w-11 text-center tabular-nums"
-                      />
-                      <button
-                        type="button"
-                        title="删除得分点"
-                        onClick={() => setCriteria((prev) => prev.filter((row) => row.id !== c.id))}
-                        className="p-1 rounded text-[var(--ink-muted)] hover:text-[var(--danger)] cursor-pointer"
+              {/* STEP 4: AI Knowledge Points + Scoring Criteria Confirmation */}
+              {showStep4 && (
+                <div className="flex flex-col gap-2">
+                  {/* Running banner */}
+                  {breakingDown && (
+                    <div className="rounded-md border border-[var(--accent)]/40 bg-[var(--accent-soft)]/30 px-2.5 py-2 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Loader2 className="w-4 h-4 animate-spin text-[var(--accent)] shrink-0" />
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-semibold text-[var(--ink-primary)]">
+                            AI 正在识别考点与得分点…（已耗时 {elapsedSec}s）
+                          </div>
+                          {progressDetail && (
+                            <div className="text-[11px] text-[var(--ink-secondary)] truncate">
+                              {progressDetail}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant="danger"
+                        onClick={() => window.workbenchApi.ai.cancelActive()}
                       >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
+                        取消
+                      </Button>
                     </div>
-                  ))}
+                  )}
+
+                  {/* Persistent inline error alert with immediate retry + diagnostics */}
+                  {!breakingDown && breakdownError && (
+                    <div className="rounded-md border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-2.5 flex flex-col gap-1.5">
+                      <div className="flex items-start gap-1.5 text-[11.5px] font-medium text-[var(--danger)]">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span className="break-words">{breakdownError}</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <Button size="xs" variant="primary" onClick={() => handleAiBreakdown()}>
+                          重新识别考点与拆点
+                        </Button>
+                        {guidedStep === 4 && (
+                          <Button size="xs" variant="ghost" onClick={() => onRequestStep?.(3)}>
+                            返回第 3 步修改原题/答案
+                          </Button>
+                        )}
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => window.workbenchApi.ai.openDiagnosticLog()}
+                        >
+                          查看诊断日志
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Extracted Knowledge Points (本题考点) */}
+                  <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold text-[var(--ink-primary)] flex items-center gap-1">
+                        <Tag className="w-3 h-3 text-[var(--accent)]" /> 本题核心考点
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        onClick={() => handleAiBreakdown()}
+                        disabled={breakingDown}
+                      >
+                        <Sparkles className="w-3 h-3" /> {criteria.length ? '重新 AI 识别' : 'AI 识别考点与拆点'}
+                      </Button>
+                    </div>
+
+                    {knowledgePoints.length > 0 ? (
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {knowledgePoints.map((kp) => (
+                          <span
+                            key={kp}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent)]/25"
+                          >
+                            {kp}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setKnowledgePoints((prev) => prev.filter((item) => item !== kp))
+                              }
+                              className="hover:opacity-75"
+                              title="删除考点"
+                            >
+                              <X className="w-2.5 h-2.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {breakingDown
+                          ? '正在提炼本题考察知识点…'
+                          : '点击右上角「AI 识别考点与拆点」，或下方手动添加考点标签'}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <Input
+                        value={newKpInput}
+                        onChange={(e) => setNewKpInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addKnowledgePoint();
+                          }
+                        }}
+                        placeholder="手动补充考点（回车添加）"
+                        className="h-6 text-[11px] px-2 flex-1"
+                      />
+                      <Button size="xs" variant="ghost" onClick={addKnowledgePoint}>
+                        <Plus className="w-3 h-3" /> 加考点
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Extracted / editable criteria list */}
+                  <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-semibold text-[var(--ink-primary)]">
+                        得分点清单（{criteria.length} 条 · 合计 {formatScore(totalCriteriaUnits)} / {maxScore || '?'} 分）
+                      </span>
+                      <Button size="xs" variant="ghost" onClick={addBlankCriterion}>
+                        <Plus className="w-3 h-3" /> 新增得分点
+                      </Button>
+                    </div>
+
+                    {criteria.length === 0 ? (
+                      <div className="text-[11px] text-[var(--ink-muted)] py-2 text-center border border-dashed border-[var(--border-subtle)] rounded">
+                        {breakingDown ? '正在生成得分点清单…' : '暂无得分点，请点击「AI 识别考点与拆点」或「新增得分点」'}
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                        {criteria.map((c, idx) => (
+                          <div
+                            key={c.id}
+                            className="flex items-center gap-1.5 bg-[var(--bg-muted)] rounded px-1.5 py-1 border border-[var(--border-subtle)]/70"
+                          >
+                            <span className="text-[10.5px] font-mono text-[var(--ink-muted)] w-4 text-center shrink-0">
+                              {idx + 1}
+                            </span>
+                            <Input
+                              value={c.description}
+                              onChange={(e) =>
+                                setCriteria((prev) =>
+                                  prev.map((row) =>
+                                    row.id === c.id ? { ...row, description: e.target.value } : row,
+                                  ),
+                                )
+                              }
+                              placeholder="得分点要求"
+                              className="h-6 text-[11.5px] px-1.5 flex-1 min-w-0"
+                            />
+                            <Input
+                              value={c.maxScore}
+                              onChange={(e) =>
+                                setCriteria((prev) =>
+                                  prev.map((row) =>
+                                    row.id === c.id ? { ...row, maxScore: e.target.value } : row,
+                                  ),
+                                )
+                              }
+                              title="分值"
+                              className="h-6 text-[11px] px-1 w-11 text-center shrink-0"
+                            />
+                            <span className="text-[10.5px] text-[var(--ink-muted)] shrink-0">分</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCriteria((prev) => prev.filter((row) => row.id !== c.id))
+                              }
+                              className="text-[var(--ink-muted)] hover:text-[var(--danger)] p-0.5"
+                              title="删除得分点"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Compact editable summary of recognized prompt & answer */}
+                    {(prompt.trim() || refAnswer.trim()) && (
+                      <details className="text-[11px] text-[var(--ink-secondary)] pt-0.5">
+                        <summary className="cursor-pointer select-none hover:text-[var(--ink-primary)]">
+                          查看 / 微调识别出的题干与参考答案文本
+                        </summary>
+                        <div className="flex flex-col gap-1.5 mt-1.5">
+                          <Textarea
+                            value={prompt}
+                            onChange={(e) => setPrompt(e.target.value)}
+                            rows={2}
+                            placeholder="题干文本"
+                            className="text-[11.5px]"
+                          />
+                          <Textarea
+                            value={refAnswer}
+                            onChange={(e) => setRefAnswer(e.target.value)}
+                            rows={2}
+                            placeholder="参考答案文本"
+                            className="text-[11.5px]"
+                          />
+                        </div>
+                      </details>
+                    )}
+                  </div>
+
+                  {guidedStep === 4 && (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <Button size="xs" variant="ghost" onClick={() => onRequestStep?.(3)}>
+                        <ArrowLeft className="w-3 h-3" /> 返回第 3 步
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant="primary"
+                        disabled={breakingDown}
+                        onClick={handleConfirmDoneSetup}
+                      >
+                        <CheckCircle2 className="w-3 h-3" /> 完成配置，进入批阅 <ArrowRight className="w-3 h-3" />
+                      </Button>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          ) : (
-            <div className="flex flex-col gap-2">
-              <Select
-                value={examId}
-                onValueChange={setExamId}
-                placeholder={exams.length ? '选择考试' : '暂无已建考试（请使用上方快速现场细则）'}
-                className="w-full"
-                options={exams.map((e) => ({ value: e.id, label: e.title }))}
-              />
-              {examDetail && (
-                <Select
-                  value={itemId}
-                  onValueChange={setItemId}
-                  placeholder={examDetail.gradingItems.length ? '选择试题细则' : '该考试暂未建主观题细则'}
-                  className="w-full"
-                  options={examDetail.gradingItems.map((i) => ({
-                    value: i.id,
-                    label: `第 ${i.label} 题（${formatScore(i.maxUnits)} 分）`,
-                  }))}
-                />
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Inline image zoom preview (kept inside right panel so native WebContentsView never covers it) */}
+      {lightboxImage && (
+        <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 flex flex-col gap-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-[var(--ink-secondary)]">图片放大预览</span>
+            <Button size="xs" variant="ghost" onClick={() => setLightboxImage(null)}>
+              <X className="w-3 h-3" /> 收起放大图
+            </Button>
+          </div>
+          <div className="rounded overflow-hidden bg-black/5 flex items-center justify-center p-1">
+            <img
+              src={lightboxImage}
+              alt="图片放大预览"
+              className="w-full max-h-72 rounded object-contain cursor-zoom-out"
+              onClick={() => setLightboxImage(null)}
+            />
+          </div>
         </div>
       )}
     </div>

@@ -242,6 +242,7 @@ export interface CrawlFrameScriptOptions {
   frameKey: string;
   scoreGroupSelector?: string;
   submitSelector?: string;
+  clipRect?: { x: number; y: number; width: number; height: number } | null;
   includeDiagnostics?: boolean;
 }
 
@@ -255,14 +256,34 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
     frameKey: options.frameKey,
     scoreGroupSelector: (options.scoreGroupSelector || '').trim(),
     submitSelector: (options.submitSelector || '').trim(),
+    clipRect: options.clipRect || null,
     includeDiagnostics: Boolean(options.includeDiagnostics),
   });
 
   return `(() => {
-    const { frameKey, scoreGroupSelector, submitSelector, includeDiagnostics } = ${payload};
+    const { frameKey, scoreGroupSelector, submitSelector, clipRect, includeDiagnostics } = ${payload};
     ${SHARED_CRAWL_HELPERS_JS}
 
-    const OVERLAY_IDS = new Set(['__cyz_roi_picker__', '__cyz_roi_frame__', '__cyz_el_picker__']);
+    const OVERLAY_IDS = new Set(['__cyz_roi_picker__', '__cyz_roi_frame__', '__cyz_score_roi_frame__', '__cyz_el_picker__']);
+
+    const intersectsClip = (r) => {
+      if (!clipRect) return true;
+      if (!r || r.width <= 0 || r.height <= 0) return false;
+      const pad = 8;
+      const rx1 = clipRect.x - pad;
+      const ry1 = clipRect.y - pad;
+      const rx2 = clipRect.x + clipRect.width + pad;
+      const ry2 = clipRect.y + clipRect.height + pad;
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (cx >= rx1 && cx <= rx2 && cy >= ry1 && cy <= ry2) return true;
+      const ix1 = Math.max(r.left, rx1);
+      const iy1 = Math.max(r.top, ry1);
+      const ix2 = Math.min(r.right, rx2);
+      const iy2 = Math.min(r.bottom, ry2);
+      if (ix2 <= ix1 || iy2 <= iy1) return false;
+      return ((ix2 - ix1) * (iy2 - iy1)) / (r.width * r.height) >= 0.4;
+    };
 
     const queryAllDeep = (root, selector) => {
       const results = [];
@@ -435,6 +456,7 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
         if (!isVisible(el, 10, 10) || isDisabledEl(el)) continue;
         const rect = el.getBoundingClientRect();
         if (rect.width > 260 || rect.height > 120) continue;
+        if (clipRect && !intersectsClip(rect)) continue;
         if (el.children.length > 4) continue;
         if (!relaxed) {
           if (!isClickable(el)) continue;
@@ -476,7 +498,27 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
     let bestGroup = [];
     let bestClusterScore = -999;
 
-    if (scoreGroupSelector) {
+    if (clipRect) {
+      const clippedItems = collectCandidates(document, true);
+      const uniq = [];
+      const seenLabels = new Set();
+      for (const it of clippedItems) {
+        if (uniq.some((u) => u.el === it.el || u.el.contains(it.el) || it.el.contains(u.el))) continue;
+        if (seenLabels.has(it.label)) continue;
+        seenLabels.add(it.label);
+        uniq.push(it);
+      }
+      if (uniq.length >= 1) {
+        bestGroup = uniq;
+        bestClusterScore = Math.max(
+          95,
+          scoreOptionCluster({
+            items: uniq,
+            containerHint: 'score clipped-box',
+          }),
+        );
+      }
+    } else if (scoreGroupSelector) {
       const container = queryOneDeep(document, scoreGroupSelector);
       if (container && isVisible(container, 10, 10)) {
         if (container.tagName === 'INPUT' || container.tagName === 'TEXTAREA' || container.getAttribute('contenteditable') === 'true') {
@@ -494,7 +536,7 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
       }
     }
 
-    if (!bestGroup.length) {
+    if (!bestGroup.length && !clipRect) {
       const allItems = collectCandidates(document, false);
       const buckets = new Map();
       for (const item of allItems) {
@@ -607,6 +649,7 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
         return;
       }
       const rect = el.getBoundingClientRect();
+      if (clipRect && !intersectsClip(rect)) return;
       if (el.getAttribute('contenteditable') === 'true' && (rect.width > 200 || rect.height > 60)) {
         return;
       }
@@ -638,7 +681,7 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
         return;
       }
 
-      let inScore = boost || 0;
+      let inScore = (boost || 0) + (clipRect ? 30 : 0);
       const positiveRe = /(?:score|mark|grade|point|fen|分|打分|给分|得分|评分|总分|小题)/i;
       if (positiveRe.test(ownAttrs)) inScore += 18;
       else if (positiveRe.test(fullHint)) inScore += 12;
@@ -648,7 +691,7 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
 
       const isCompact = rect.width >= 24 && rect.width <= 180;
       if (isCompact) inScore += 8;
-      if (rect.width > 240 && !positiveRe.test(ownAttrs)) return;
+      if (rect.width > 240 && !positiveRe.test(ownAttrs) && !clipRect) return;
       if (inScore < 15) return;
 
       seenInputEls.add(el);
@@ -723,9 +766,11 @@ export function buildCrawlFrameScript(options: CrawlFrameScriptOptions): string 
         if (!rawTxt || rawTxt.length > 16) continue;
         if (/^(?:首页|返回|退出|设置|帮助|登录)$/.test(rawTxt)) continue;
 
+        const clipBoost = clipRect && intersectsClip(rect) ? 60 : 0;
         for (const rule of submitRules) {
-          if (rule.re.test(rawTxt) && rule.rank > submitRank) {
-            submitRank = rule.rank;
+          const totalRank = rule.rank + clipBoost;
+          if (rule.re.test(rawTxt) && totalRank > submitRank) {
+            submitRank = totalRank;
             submitEl = el;
             submitLabel = rawTxt;
           }

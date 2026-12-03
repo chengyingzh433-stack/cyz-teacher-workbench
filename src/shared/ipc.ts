@@ -49,7 +49,7 @@ import type {
   ZhixueState,
 } from './types';
 import type { TableBook, TableMapping } from './gradebook/table';
-import type { BreakdownResult, GradingResult, Stage1ScanResult } from './ai-engine';
+import type { AiProgressEvent, BreakdownResult, GradingResult, Stage1ScanResult } from './ai-engine';
 import type {
   ContentRevisionDTO,
   QuestionAssetDTO,
@@ -305,6 +305,7 @@ export interface WorkbenchApi {
     }) => Promise<RemoteModelInfo[]>;
     breakdownReference: (params: {
       prompt: string;
+      questionImageDataUrls?: string[];
       referenceAnswer: string;
       referenceImageDataUrls: string[];
       totalScoreHint?: string;
@@ -336,6 +337,8 @@ export interface WorkbenchApi {
       baseContent?: string;
       customPrompt?: string;
     }) => Promise<{ content: string }>;
+    cancelActive: () => Promise<void>;
+    onProgress: (cb: (event: AiProgressEvent) => void) => () => void;
     getDiagnosticLogs: () => Promise<{ path: string | null; entries: string[] }>;
     openDiagnosticLog: () => Promise<{ path: string }>;
   };
@@ -450,10 +453,15 @@ export interface WorkbenchApi {
     }>;
     getSiteProfile: (url?: string) => Promise<ZhixueSiteProfile>;
     saveSiteProfile: (patch: Partial<ZhixueSiteProfile> & { url?: string }) => Promise<ZhixueSiteProfile>;
-    pickRegion: () => Promise<ZhixueRoiRect | null>;
+    pickRegion: (kind?: 'answer' | 'score') => Promise<ZhixueRoiRect | null>;
     cancelPickRegion: () => Promise<void>;
-    setRoiHighlight: (rect: ZhixueRoiRect | null, visible: boolean) => Promise<void>;
+    setRoiHighlight: (
+      rect: ZhixueRoiRect | null,
+      visible: boolean,
+      scoreRect?: ZhixueRoiRect | null,
+    ) => Promise<void>;
     crawlControls: (hints?: {
+      scoreRoi?: ZhixueRoiRect | null;
       scoreGroupSelector?: string;
       scoreGroupFrameUrl?: string;
       submitSelector?: string;
@@ -466,6 +474,7 @@ export interface WorkbenchApi {
       optionId?: string;
       frameUrl?: string;
       autoSubmit?: boolean;
+      scoreRoi?: ZhixueRoiRect | null;
       scoreGroupSelector?: string;
       scoreGroupFrameUrl?: string;
       submitSelector?: string;

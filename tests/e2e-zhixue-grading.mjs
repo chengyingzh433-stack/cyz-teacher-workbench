@@ -203,21 +203,76 @@ const serverA = http.createServer((req, res) => {
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       lastVisionPayload = body;
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        parsed = {};
+      }
+      const modelName = String(parsed.model || '');
+
+      // Simulate PaddleOCR-VL failing quickly so E2E verifies immediate OCR error visibility
+      // while VLM restored text + scoring continue gracefully without hanging!
+      if (/paddleocr/i.test(modelName)) {
+        assert.ok(
+          Number(parsed.max_tokens || 0) <= 4096,
+          'PaddleOCR-VL request max_tokens must be <= 4096',
+        );
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: { message: '模拟 OCR 网关 500 报错（测试即时可见报错）' } }));
+        return;
+      }
+
+      const serialized = JSON.stringify(parsed.messages || []);
+      let replyJson;
+      if (serialized.includes('盲识图复原员')) {
+        replyJson = {
+          restoredText: '① 由动能定理 W = 1/2 mv²（2分）\n② F = ma = 6 N（2分）',
+          formulas: ['W = 1/2 mv²', 'F = ma'],
+          legibility: 'clear',
+          legibilityNote: '手写字迹清晰可辨',
+        };
+      } else if (serialized.includes('得分点采纳评审器')) {
+        let judgeCriteria = [];
+        try {
+          const judgeInput = JSON.parse(String(parsed.messages?.[1]?.content || '{}'));
+          judgeCriteria = Array.isArray(judgeInput.criteria) ? judgeInput.criteria : [];
+        } catch {
+          judgeCriteria = [];
+        }
+        const mockRows = [
+          { status: 'full', suggestedScore: '2', quote: 'W = 1/2 mv²', reason: '已写出动能定理表达式' },
+          { status: 'full', suggestedScore: '2', quote: 'F = ma = 6 N', reason: '计算得到 F = 6 N' },
+          { status: 'none', suggestedScore: '0', quote: '', reason: '未求出位移 x = 8 m' },
+        ];
+        replyJson = {
+          adoptions: judgeCriteria.map((c, idx) => ({
+            criterionId: c.criterionId,
+            ...(mockRows[idx] || { status: 'none', suggestedScore: '0', quote: '', reason: '未作答' }),
+          })),
+          overallComment: '前两步正确，缺少第三问求解过程',
+        };
+      } else {
+        replyJson = {
+          questionText: '如图所示，质量 m = 2kg 的物体在恒力 F 作用下从静止开始加速运动…',
+          knowledgePoints: ['动能定理', '牛顿第二定律'],
+          referenceAnswer:
+            '① 由动能定理 W = 1/2 mv² - 0（2分）\n② 结合牛顿第二定律 F = ma 得 F = 6 N（2分）\n③ 求得位移 x = 8 m（2分）',
+          criteria: [
+            { unitLabel: '第1问', unitMax: '6', description: '列出动能定理表达式', maxScore: '2', stepScore: '1' },
+            { unitLabel: '第1问', unitMax: '6', description: '由牛顿第二定律求 F = 6 N', maxScore: '2', stepScore: '1' },
+            { unitLabel: '第1问', unitMax: '6', description: '解得最终位移 x = 8 m', maxScore: '2', stepScore: '1' },
+          ],
+        };
+      }
+
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(
         JSON.stringify({
           choices: [
             {
               message: {
-                content: JSON.stringify({
-                  referenceAnswer:
-                    '① 由动能定理 W = 1/2 mv² - 0（2分）\n② 结合牛顿第二定律 F = ma 得 F = 6 N（2分）\n③ 求得位移 x = 8 m（2分）',
-                  criteria: [
-                    { unitLabel: '第1问', unitMax: '6', description: '列出动能定理表达式', maxScore: '2', stepScore: '1' },
-                    { unitLabel: '第1问', unitMax: '6', description: '由牛顿第二定律求 F = 6 N', maxScore: '2', stepScore: '1' },
-                    { unitLabel: '第1问', unitMax: '6', description: '解得最终位移 x = 8 m', maxScore: '2', stepScore: '1' },
-                  ],
-                }),
+                content: JSON.stringify(replyJson),
               },
             },
           ],
@@ -291,12 +346,12 @@ app.on('browser-window-created', (_ev, win) => {
   win.webContents.once('did-finish-load', async () => {
     try {
       await sleep(900);
-      // 1. Seed mock Vision OpenAI endpoint via real IPC (so AI image rubric breakdown hits serverA)
+      // 1. Seed mock Vision OpenAI endpoint + PaddleOCR-VL OCR endpoint via real IPC
       await win.webContents.executeJavaScript(`window.workbenchApi.ai.saveConfig({
         general: { provider: 'custom', url: 'http://127.0.0.1:${portA}/v1', model: 'mock-vision-vl', key: 'mock-key' },
         vision: { mode: 'inherit', url: '', model: '' },
         judge: { mode: 'inherit', url: '', model: '' },
-        ocr: { mode: 'off', url: '', model: '' },
+        ocr: { mode: 'vision-model', url: 'http://127.0.0.1:${portA}/v1', model: 'PaddlePaddle/PaddleOCR-VL-1.5', key: 'mock-key' },
       })`);
 
       // Load demo class so main workspace opens cleanly, then enter 智学网伴侣
@@ -310,6 +365,13 @@ app.on('browser-window-created', (_ev, win) => {
         await sleep(1100);
       }
 
+      // Pre-seed a saved ROI on cross-origin origin BEFORE opening 智学网伴侣 to confirm
+      // stale historical ROI is NEVER auto-drawn just by entering marking mode!
+      await win.webContents.executeJavaScript(`window.workbenchApi.zhixue.saveSiteProfile({
+        url: 'http://127.0.0.1:${portA}/cross-origin',
+        roi: { x: 16, y: 16, width: 280, height: 180 },
+      })`);
+
       await win.webContents.executeJavaScript(`(() => {
         const btn = Array.from(document.querySelectorAll('aside button')).find((b) => (b.textContent || '').includes('智学网伴侣'));
         if (!btn) throw new Error('智学网伴侣 sidebar button not found');
@@ -317,14 +379,7 @@ app.on('browser-window-created', (_ev, win) => {
       })()`);
       await sleep(750);
 
-      // Verify empty quick-rubric badge accurately reads 待填答案 (NOT 已就绪)
-      const initialBadgeOk = await win.webContents.executeJavaScript(`(() => {
-        const text = document.querySelector('main')?.innerText || '';
-        return text.includes('待填答案');
-      })()`);
-      assert.equal(initialBadgeOk, true, 'Empty quick rubric badge must show 待填答案 instead of misleading 已就绪');
-
-      // 2. Navigate WebContentsView to cross-origin iframe test page
+      // Navigate WebContentsView to cross-origin iframe test page
       const crossUrl = `http://127.0.0.1:${portA}/cross-origin`;
       await win.webContents.executeJavaScript(`(() => {
         const input = document.querySelector('main form input');
@@ -335,10 +390,35 @@ app.on('browser-window-created', (_ev, win) => {
       })()`);
       await sleep(1200);
 
-      // Trigger 自动爬取得分选项 across mainFrame + cross-origin iframe
+      const childView = win.contentView.children[0];
+      const staleDrawnOnEntry = await childView.webContents.executeJavaScript(
+        `Boolean(document.getElementById('__cyz_roi_frame__'))`,
+      );
+      assert.equal(staleDrawnOnEntry, false, 'Must NOT auto-draw saved ROI on entering marking mode');
+
+      // Step 1: Click 「沿用上次答题区」 -> confirm preview & green overlay appear -> Next to Step 2
       await win.webContents.executeJavaScript(`(() => {
-        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('自动爬取得分选项'));
-        if (!btn) throw new Error('自动爬取得分选项 button not found');
+        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('沿用上次答题区'));
+        if (!btn) throw new Error('沿用上次答题区 button not found on Step 1');
+        btn.click();
+      })()`);
+      await sleep(600);
+      const drawnAfterExplicitReuse = await childView.webContents.executeJavaScript(
+        `Boolean(document.getElementById('__cyz_roi_frame__'))`,
+      );
+      assert.equal(drawnAfterExplicitReuse, true, 'Green ROI highlight must draw after explicit confirmation');
+
+      await win.webContents.executeJavaScript(`(() => {
+        const nextBtn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('下一步：框选得分区'));
+        if (!nextBtn) throw new Error('Step 1 -> Step 2 button not found');
+        nextBtn.click();
+      })()`);
+      await sleep(300);
+
+      // Step 2: Trigger 全页自动探测 across mainFrame + cross-origin iframe
+      await win.webContents.executeJavaScript(`(() => {
+        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('全页自动探测'));
+        if (!btn) throw new Error('全页自动探测 button not found on Step 2');
         btn.click();
       })()`);
       await sleep(600);
@@ -360,7 +440,12 @@ app.on('browser-window-created', (_ev, win) => {
       assert.equal(crossCheck.hasFull, true, 'Must crawl 满分(6) button');
       assert.equal(crossCheck.ignoredPager12, true, 'Must NOT confuse top 1..12 pagination buttons as scores');
 
-      // Click crawled "3" -> click 打分并提交 (triggers full DOM rebuild inside cross-origin iframe!)
+      // Test clicking "3" on Step 2 preview AND jumping to Grade view to test applyScore + SPA self-heal
+      await win.webContents.executeJavaScript(`(() => {
+        const gradeTab = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').trim().startsWith('开始批阅'));
+        gradeTab.click();
+      })()`);
+      await sleep(250);
       await win.webContents.executeJavaScript(`(() => {
         const b3 = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').trim() === '3');
         if (!b3) throw new Error('Score 3 option button not found');
@@ -373,7 +458,6 @@ app.on('browser-window-created', (_ev, win) => {
       })()`);
       await sleep(550);
 
-      const childView = win.contentView.children[0];
       const subFrame = childView.webContents.mainFrame.framesInSubtree.find((f) => f.url.includes(String(portB)));
       assert.ok(subFrame, 'Cross-origin subframe must exist in framesInSubtree');
       const frameAfterFirst = await subFrame.executeJavaScript('window.__frameState');
@@ -396,7 +480,14 @@ app.on('browser-window-created', (_ev, win) => {
       assert.ok(diagText.includes('活跃 Frame 数: 2'), 'diagnosePage must inspect both main & cross-origin frames');
       await capture(win, '01-cross-origin-crawled.png');
 
-      // 3. Test Shadow DOM + table cell marking page
+      // Switch back to Step 2 and reuse saved ROI after origin change check for Shadow DOM page
+      await win.webContents.executeJavaScript(`(() => {
+        const step2Btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('② 得分区'));
+        step2Btn.click();
+      })()`);
+      await sleep(200);
+
+      // 3. Test Shadow DOM + table cell marking page on Step 2
       const shadowUrl = `http://127.0.0.1:${portA}/shadow-table`;
       await win.webContents.executeJavaScript(`(() => {
         const input = document.querySelector('main form input');
@@ -407,7 +498,8 @@ app.on('browser-window-created', (_ev, win) => {
       })()`);
       await sleep(950);
       await win.webContents.executeJavaScript(`(() => {
-        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('自动爬取得分选项'));
+        const btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('全页自动探测'));
+        if (!btn) throw new Error('全页自动探测 button not found for shadow-table');
         btn.click();
       })()`);
       await sleep(550);
@@ -416,6 +508,13 @@ app.on('browser-window-created', (_ev, win) => {
         return t.includes('已爬取 4 个分值') && t.includes('提交打分');
       })()`);
       assert.equal(shadowCheck, true, 'Must crawl Shadow DOM table score cells & shadow submit button');
+
+      // Switch to Grade view, click 4 + submit
+      await win.webContents.executeJavaScript(`(() => {
+        const gradeTab = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').trim().startsWith('开始批阅'));
+        gradeTab.click();
+      })()`);
+      await sleep(200);
       await win.webContents.executeJavaScript(`(() => {
         const b4 = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').trim() === '4');
         b4.click();
@@ -431,7 +530,7 @@ app.on('browser-window-created', (_ev, win) => {
       assert.equal(shadowDomState.submitted, true, 'Must click Shadow DOM submit button');
       await capture(win, '02-shadow-table-crawled.png');
 
-      // 4. Test system native clipboard image read -> 「贴图拆点」 -> Vision AI auto-recognition & scoring points!
+      // 4. Test Step 3 (Question + Reference Answer images) & Step 4 (AI Knowledge Points + Criteria)
       const clipImg = nativeImage.createFromBuffer(samplePngBuffer);
       assert.equal(clipImg.isEmpty(), false, 'Sample PNG for clipboard must decode cleanly');
       const electronMod = await import('electron');
@@ -443,23 +542,43 @@ app.on('browser-window-created', (_ev, win) => {
         ]);
       }
 
-      // Open rubric card and click 「贴图拆点」
+      // Open Step 3 directly from top stepper pill
       await win.webContents.executeJavaScript(`(() => {
-        const rubricToggle = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('本题评分细则'));
-        rubricToggle.click();
+        const step3Btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('③ 题与答案'));
+        if (!step3Btn) throw new Error('③ 题与答案 step button not found');
+        step3Btn.click();
       })()`);
       await sleep(250);
 
-      // Verify both DOM paste event (ClipboardEvent with DataTransfer image File) AND OS clipboard read!
+      // Verify empty quick-rubric badge accurately reads 待填答案 (NOT 已就绪)
+      const emptyBadgeOk = await win.webContents.executeJavaScript(`(() => {
+        const text = document.querySelector('main')?.innerText || '';
+        return text.includes('待填答案');
+      })()`);
+      assert.equal(emptyBadgeOk, true, 'Empty quick rubric badge must show 待填答案 instead of 已就绪');
+
+      // Verify pasting images into BOTH 原题 textarea and 参考答案 textarea, then trigger Step 4 AI breakdown!
       await win.webContents.executeJavaScript(`(() => {
-        const ta = Array.from(document.querySelectorAll('main textarea')).find((el) => (el.placeholder || '').includes('粘贴参考答案'));
-        if (!ta) throw new Error('Reference answer textarea not found');
         const bytes = new Uint8Array(${JSON.stringify(Array.from(samplePngBuffer))});
-        const file = new File([bytes], 'answer-clipboard.png', { type: 'image/png' });
-        const dt = new DataTransfer();
-        dt.items.add(file);
-        const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt });
-        ta.dispatchEvent(ev);
+        const qTa = Array.from(document.querySelectorAll('main textarea')).find((el) => (el.placeholder || '').includes('粘贴原题'));
+        const rTa = Array.from(document.querySelectorAll('main textarea')).find((el) => (el.placeholder || '').includes('粘贴参考答案'));
+        if (!qTa || !rTa) throw new Error('Question or reference answer textarea not found on Step 3');
+
+        const qDt = new DataTransfer();
+        qDt.items.add(new File([bytes], 'question-clipboard.png', { type: 'image/png' }));
+        qTa.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: qDt }));
+
+        const rDt = new DataTransfer();
+        rDt.items.add(new File([bytes], 'answer-clipboard.png', { type: 'image/png' }));
+        rTa.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: rDt }));
+      })()`);
+      await sleep(450);
+
+      // Click 「下一步：AI 识别考点并拆得分点」 to enter Step 4 & invoke breakdown
+      await win.webContents.executeJavaScript(`(() => {
+        const nextBtn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('AI 识别考点并拆得分点'));
+        if (!nextBtn) throw new Error('AI 识别考点并拆得分点 button not found');
+        nextBtn.click();
       })()`);
 
       const deadline = Date.now() + 8000;
@@ -467,40 +586,108 @@ app.on('browser-window-created', (_ev, win) => {
         const ok = await win.webContents.executeJavaScript(`(() => {
           const t = document.body.innerText;
           const inputs = Array.from(document.querySelectorAll('main input')).map((i) => i.value || '');
-          return inputs.some((v) => v.includes('列出动能定理表达式')) && t.includes('已就绪') && t.includes('满分 6 分');
+          return (
+            inputs.some((v) => v.includes('列出动能定理表达式')) &&
+            t.includes('动能定理') &&
+            t.includes('牛顿第二定律') &&
+            t.includes('3个得分点')
+          );
         })()`);
         if (ok) break;
         await sleep(200);
       }
 
-      const pasteCheck = await win.webContents.executeJavaScript(`(() => {
+      const step4Check = await win.webContents.executeJavaScript(`(() => {
         const t = document.body.innerText;
-        const ta = Array.from(document.querySelectorAll('main textarea')).find((el) => (el.placeholder || '').includes('粘贴参考答案'));
         const inputs = Array.from(document.querySelectorAll('main input')).map((i) => i.value || '');
-        const thumb = document.querySelector('main img[alt="参考答案图 1"]');
         return {
-          hasThumb: Boolean(thumb && thumb.src.startsWith('data:image/png;base64,')),
-          refFilled: Boolean(ta && ta.value.includes('牛顿第二定律')),
+          hasKp1: t.includes('动能定理'),
+          hasKp2: t.includes('牛顿第二定律'),
           hasPoint1: inputs.some((v) => v.includes('列出动能定理表达式')),
           hasPoint3: inputs.some((v) => v.includes('解得最终位移')),
-          isReadyBadge: t.includes('已就绪'),
+          hasSummaryBadge: t.includes('3个得分点') && t.includes('满分6分'),
         };
       })()`);
-      assert.equal(pasteCheck.hasThumb, true, 'Pasted answer image thumbnail must render');
-      assert.equal(pasteCheck.refFilled, true, 'Vision AI must fill reference answer textarea from pasted image');
-      assert.equal(pasteCheck.hasPoint1, true, 'Must extract rubric criterion #1 from pasted image');
-      assert.equal(pasteCheck.hasPoint3, true, 'Must extract rubric criterion #3 from pasted image');
-      assert.equal(pasteCheck.isReadyBadge, true, 'Badge must turn 已就绪 once image & criteria loaded');
+      assert.equal(step4Check.hasKp1, true, 'Step 4 must display extracted knowledgePoint 动能定理');
+      assert.equal(step4Check.hasKp2, true, 'Step 4 must display extracted knowledgePoint 牛顿第二定律');
+      assert.equal(step4Check.hasPoint1, true, 'Must extract rubric criterion #1 from pasted image');
+      assert.equal(step4Check.hasPoint3, true, 'Must extract rubric criterion #3 from pasted image');
+      assert.equal(step4Check.hasSummaryBadge, true, 'Badge must summarize 3个得分点 · 满分6分');
       assert.ok(lastVisionPayload.includes('data:image/png;base64,'), 'Main AI proxy must receive pasted image_url');
+
+      // Switch back to Step 3 briefly to confirm pasted question/answer thumbnails survived, then proceed to Grade view
+      const thumbsCheck = await win.webContents.executeJavaScript(`(() => {
+        const step3Btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('③ 题与答案'));
+        step3Btn.click();
+        return true;
+      })()`);
+      assert.equal(thumbsCheck, true);
+      await sleep(200);
+      const imgCheck = await win.webContents.executeJavaScript(`(() => {
+        const qThumb = document.querySelector('main img[alt="原题图片 1"]');
+        const rThumb = document.querySelector('main img[alt="参考答案图片 1"]');
+        return {
+          hasQThumb: Boolean(qThumb && qThumb.src.startsWith('data:image/png;base64,')),
+          hasRThumb: Boolean(rThumb && rThumb.src.startsWith('data:image/png;base64,')),
+        };
+      })()`);
+      assert.equal(imgCheck.hasQThumb, true, 'Pasted original question thumbnail must render and stay mounted');
+      assert.equal(imgCheck.hasRThumb, true, 'Pasted reference answer thumbnail must render and stay mounted');
+      await capture(win, '03-rubric-paste-image.png');
+
+      // Jump to Step 4 -> click 「完成配置，进入批阅」 -> run dual-model blind scan + scoring!
+      await win.webContents.executeJavaScript(`(() => {
+        const step4Btn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('④ 考点细则'));
+        step4Btn.click();
+      })()`);
+      await sleep(200);
+      await win.webContents.executeJavaScript(`(() => {
+        const doneBtn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('完成配置，进入批阅'));
+        if (!doneBtn) throw new Error('完成配置，进入批阅 button not found');
+        doneBtn.click();
+      })()`);
+      await sleep(250);
+
+      // Run AI grading and verify Stage 3 OCR 500 error surfaces IMMEDIATELY while VLM + Scoring still succeed!
+      await win.webContents.executeJavaScript(`(() => {
+        const runBtn = Array.from(document.querySelectorAll('main button')).find((b) => (b.textContent || '').includes('单次抓图'));
+        if (!runBtn) throw new Error('单次抓图 → AI 识图判分 button not found');
+        runBtn.click();
+      })()`);
+
+      const gradeDeadline = Date.now() + 10000;
+      while (Date.now() < gradeDeadline) {
+        const done = await win.webContents.executeJavaScript(`(() => {
+          const t = document.body.innerText;
+          return t.includes('已写出动能定理表达式') && t.includes('辅助 OCR 交叉检验失败');
+        })()`);
+        if (done) break;
+        await sleep(200);
+      }
+
+      const gradeCheck = await win.webContents.executeJavaScript(`(() => {
+        const t = document.body.innerText;
+        const scanBox = Array.from(document.querySelectorAll('main textarea')).find((el) => (el.placeholder || '').includes('AI 识图后'));
+        return {
+          hasRestoredText: Boolean(scanBox && scanBox.value.includes('动能定理')),
+          hasCriterionReason: t.includes('已写出动能定理表达式'),
+          hasOcrErrorVisible: t.includes('辅助 OCR 交叉检验失败'),
+          hasMonitorCard: t.includes('双模型交叉检验执行监控') && t.includes('③ 辅助 OCR 交叉检验'),
+        };
+      })()`);
+      assert.equal(gradeCheck.hasRestoredText, true, 'Stage 2 VLM restored text must still populate when OCR fails');
+      assert.equal(gradeCheck.hasCriterionReason, true, 'Stage 4 scoring must still complete when OCR fails');
+      assert.equal(gradeCheck.hasOcrErrorVisible, true, 'OCR failure must surface immediately in inline error banner');
+      assert.equal(gradeCheck.hasMonitorCard, true, '4-stage pipeline monitor card must stay visible');
+      await capture(win, '04-grade-dual-model-ocr-error.png');
 
       // Also directly verify main-process readClipboardImage IPC works cleanly in Electron 45
       const clipReadRes = await win.webContents.executeJavaScript(`window.workbenchApi.readClipboardImage()`);
       assert.ok(clipReadRes && clipReadRes.dataUrl.startsWith('data:image/png;base64,'), 'Electron 45 clipboard image reader must return valid PNG dataUrl');
-      await capture(win, '03-rubric-paste-image.png');
 
       assert.equal(asyncKeychainCalls, 0, 'Must never trigger passive macOS Keychain prompts');
       assert.equal(errors.length, 0, `Unexpected runtime errors:\n${errors.join('\n')}`);
-      console.log('[ZHIXUE PASS] Cross-origin iframe + Shadow DOM crawler, SPA self-heal, Electron 45 clipboard image read, and image-paste rubric breakdown passed with 0 errors!');
+      console.log('[ZHIXUE PASS] 4-step workflow, Cross-origin/Shadow crawler, question+answer image breakdown, and immediate OCR error surfacing passed with 0 errors!');
       serverA.close();
       serverB.close();
       fs.rmSync(tmpRoot, { recursive: true, force: true });

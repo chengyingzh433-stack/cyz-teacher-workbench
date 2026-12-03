@@ -82,9 +82,14 @@ export class ZhixueCompanionManager {
   private lastBounds: { x: number; y: number; width: number; height: number } | null = null;
   private fitTimer: ReturnType<typeof setTimeout> | null = null;
   private settleFitTimer: ReturnType<typeof setTimeout> | null = null;
-  private lastRoiHighlight: { rect: ZhixueRoiRect | null; visible: boolean } = {
+  private lastRoiHighlight: {
+    rect: ZhixueRoiRect | null;
+    visible: boolean;
+    scoreRect?: ZhixueRoiRect | null;
+  } = {
     rect: null,
     visible: false,
+    scoreRect: null,
   };
 
   constructor(
@@ -227,15 +232,16 @@ export class ZhixueCompanionManager {
     const key = originKeyOf(url || this.getState().url);
     const existing = this.profiles[key];
     if (existing) return { ...existing };
-    return { origin: key, roi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
+    return { origin: key, roi: null, scoreRoi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
   }
 
   saveSiteProfile(patch: Partial<ZhixueSiteProfile> & { url?: string }): ZhixueSiteProfile {
     const key = patch.origin || originKeyOf(patch.url || this.getState().url);
-    const prev = this.profiles[key] || { origin: key, roi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
+    const prev = this.profiles[key] || { origin: key, roi: null, scoreRoi: null, autoDelaySec: 1.5, zoomMode: 'fit' };
     const next: ZhixueSiteProfile = {
       origin: key,
       roi: patch.roi !== undefined ? patch.roi : prev.roi,
+      scoreRoi: patch.scoreRoi !== undefined ? patch.scoreRoi : prev.scoreRoi ?? null,
       scoreGroupSelector:
         patch.scoreGroupSelector !== undefined ? patch.scoreGroupSelector : prev.scoreGroupSelector,
       scoreGroupFrameUrl:
@@ -309,8 +315,8 @@ export class ZhixueCompanionManager {
     if (wc) {
       wc.setZoomFactor(clamped);
       this.saveSiteProfile({ url: wc.getURL() || this.currentUrl, zoomMode: 'manual', zoomFactor: clamped });
-      if (this.lastRoiHighlight.visible && this.lastRoiHighlight.rect) {
-        void this.setRoiHighlight(this.lastRoiHighlight.rect, true);
+      if (this.lastRoiHighlight.visible && (this.lastRoiHighlight.rect || this.lastRoiHighlight.scoreRect)) {
+        void this.setRoiHighlight(this.lastRoiHighlight.rect, true, this.lastRoiHighlight.scoreRect ?? null);
       }
     }
     const st = this.getState();
@@ -334,8 +340,8 @@ export class ZhixueCompanionManager {
         return this.fitWidthNow();
       }
       wc.setZoomFactor(1);
-      if (this.lastRoiHighlight.visible && this.lastRoiHighlight.rect) {
-        void this.setRoiHighlight(this.lastRoiHighlight.rect, true);
+      if (this.lastRoiHighlight.visible && (this.lastRoiHighlight.rect || this.lastRoiHighlight.scoreRect)) {
+        void this.setRoiHighlight(this.lastRoiHighlight.rect, true, this.lastRoiHighlight.scoreRect ?? null);
       }
     }
     const st = this.getState();
@@ -370,7 +376,7 @@ export class ZhixueCompanionManager {
         const limit = Math.min(els.length, 90);
         for (let i = 0; i < limit; i++) {
           const el = els[i];
-          if (!el || el.id === '__cyz_roi_picker__' || el.id === '__cyz_roi_frame__' || el.id === '__cyz_el_picker__') continue;
+          if (!el || el.id === '__cyz_roi_picker__' || el.id === '__cyz_roi_frame__' || el.id === '__cyz_score_roi_frame__' || el.id === '__cyz_el_picker__') continue;
           const st = getComputedStyle(el);
           if (st.display === 'none' || st.visibility === 'hidden') continue;
           const mw = parseFloat(st.minWidth || '0');
@@ -577,17 +583,28 @@ export class ZhixueCompanionManager {
 
   /**
    * Injects a Shadow-DOM isolated drag-selection overlay inside WebContentsView
-   * so the teacher can draw the exact answer-sheet reading region directly on Zhixuewang.
+   * so the teacher can draw the answer-sheet reading region or score control box directly on Zhixuewang.
    */
-  async pickRegion(): Promise<ZhixueRoiRect | null> {
+  async pickRegion(kind: 'answer' | 'score' = 'answer'): Promise<ZhixueRoiRect | null> {
     const wc = this.getLiveWebContents();
     if (!wc || !this.attached) {
-      throw new Error('请先打开网阅页面再框选读取区域');
+      throw new Error('请先打开网阅页面再框选区域');
     }
     await this.cancelPickElement();
     const zoom = wc.getZoomFactor() || 1;
+    const isScore = kind === 'score';
+    const pickerMeta = JSON.stringify({
+      color: isScore ? '#f59e0b' : '#10b981',
+      fill: isScore ? 'rgba(245,158,11,0.12)' : 'rgba(16,185,129,0.12)',
+      tagInk: isScore ? '#451a03' : '#052e16',
+      bannerText: isScore
+        ? '第二步：拖拽框选【网页得分区（分值按钮/输入框/提交键）】（回车确认 · Esc 取消）'
+        : '第一步：拖拽框选【学生手写答题区】（回车确认 · Esc 取消）',
+      okText: isScore ? '✓ 确认得分区' : '✓ 确认答题区',
+    });
     const result = (await wc.executeJavaScript(`new Promise((resolve) => {
       const ZOOM = ${Number(zoom.toFixed(4))};
+      const META = ${pickerMeta};
       const OLD = document.getElementById('__cyz_roi_picker__');
       if (OLD) {
         if (typeof OLD.__cyzCancel === 'function') OLD.__cyzCancel();
@@ -600,32 +617,34 @@ export class ZhixueCompanionManager {
       shadow.innerHTML = \`
         <style>
           .mask { position:fixed; inset:0; background:rgba(15,23,42,0.34); cursor:crosshair; user-select:none; font-family:system-ui,-apple-system,sans-serif; }
-          .banner { position:fixed; top:14px; left:50%; transform:translateX(-50%); background:#0f172a; color:#f8fafc; padding:8px 14px; border-radius:999px; font-size:12.5px; display:flex; align-items:center; gap:10px; box-shadow:0 8px 24px rgba(0,0,0,0.3); pointer-events:auto; }
-          .banner button { border:none; border-radius:6px; padding:3px 9px; font-size:12px; cursor:pointer; background:rgba(255,255,255,0.16); color:#fff; }
+          .banner { position:fixed; top:14px; left:50%; transform:translateX(-50%); background:#0f172a; color:#f8fafc; padding:8px 14px; border-radius:999px; font-size:12.5px; display:flex; align-items:center; gap:10px; box-shadow:0 8px 24px rgba(0,0,0,0.3); pointer-events:auto; max-width:92vw; }
+          .banner button { border:none; border-radius:6px; padding:3px 9px; font-size:12px; cursor:pointer; background:rgba(255,255,255,0.16); color:#fff; flex-shrink:0; }
           .banner button:hover { background:rgba(255,255,255,0.28); }
-          .box { position:fixed; border:2px solid #10b981; background:rgba(16,185,129,0.12); box-shadow:0 0 0 9999px rgba(15,23,42,0.22); pointer-events:none; display:none; }
-          .size { position:absolute; top:-24px; left:0; background:#10b981; color:#052e16; font-weight:700; font-size:11px; padding:2px 6px; border-radius:4px; white-space:nowrap; }
+          .box { position:fixed; border:2px solid \${META.color}; background:\${META.fill}; box-shadow:0 0 0 9999px rgba(15,23,42,0.22); pointer-events:none; display:none; }
+          .size { position:absolute; top:-24px; left:0; background:\${META.color}; color:\${META.tagInk}; font-weight:700; font-size:11px; padding:2px 6px; border-radius:4px; white-space:nowrap; }
           .actions { position:fixed; display:none; gap:6px; background:#0f172a; padding:6px 8px; border-radius:10px; box-shadow:0 8px 24px rgba(0,0,0,0.35); pointer-events:auto; }
           .actions button { border:none; border-radius:6px; padding:5px 11px; font-size:12px; font-weight:600; cursor:pointer; }
-          .ok { background:#10b981; color:#052e16; }
-          .ok:hover { background:#34d399; }
+          .ok { background:\${META.color}; color:\${META.tagInk}; }
+          .ok:hover { filter:brightness(1.08); }
           .retry { background:rgba(255,255,255,0.15); color:#fff; }
           .cancel { background:rgba(239,68,68,0.25); color:#fecaca; }
         </style>
         <div class="mask" id="mask">
           <div class="banner" id="banner">
-            <span>拖拽框选【学生手写答卷读取区域】（回车确认 · Esc 取消）</span>
+            <span id="bannerTxt"></span>
             <button type="button" id="topCancel">取消</button>
           </div>
           <div class="box" id="box"><span class="size" id="sizeTag"></span></div>
           <div class="actions" id="actions">
-            <button type="button" class="ok" id="btnOk">✓ 确认读取区域</button>
+            <button type="button" class="ok" id="btnOk"></button>
             <button type="button" class="retry" id="btnRetry">重新框选</button>
             <button type="button" class="cancel" id="btnCancel">取消</button>
           </div>
         </div>
       \`;
       document.documentElement.appendChild(host);
+      shadow.getElementById('bannerTxt').textContent = META.bannerText;
+      shadow.getElementById('btnOk').textContent = META.okText;
 
       const mask = shadow.getElementById('mask');
       const box = shadow.getElementById('box');
@@ -737,60 +756,165 @@ export class ZhixueCompanionManager {
   }
 
   /**
-   * Renders a non-interactive dashed guide border OUTSIDE the ROI coordinates
-   * so capturePage(roi) contains 0 border pixels while the teacher always sees the active zone.
+   * Renders non-interactive dashed guide borders OUTSIDE the ROI coordinates
+   * so capturePage(roi) contains 0 border pixels while the teacher sees active zones clearly.
    */
-  async setRoiHighlight(rect: ZhixueRoiRect | null, visible: boolean): Promise<void> {
-    this.lastRoiHighlight = { rect, visible };
+  async setRoiHighlight(
+    rect: ZhixueRoiRect | null,
+    visible: boolean,
+    scoreRect: ZhixueRoiRect | null = null,
+  ): Promise<void> {
+    this.lastRoiHighlight = { rect, visible, scoreRect };
     const wc = this.getLiveWebContents();
     if (!wc) return;
-    const clamped = rect ? this.clampRect(rect) : null;
     const zoom = wc.getZoomFactor() || 1;
-    const cssRect = clamped
-      ? {
-          x: Math.round(clamped.x / zoom),
-          y: Math.round(clamped.y / zoom),
-          width: Math.round(clamped.width / zoom),
-          height: Math.round(clamped.height / zoom),
-          dipW: clamped.width,
-          dipH: clamped.height,
-        }
-      : null;
-    const payload = JSON.stringify({ rect: cssRect, visible });
+    const toCss = (raw: ZhixueRoiRect | null | undefined) => {
+      const clamped = raw ? this.clampRect(raw) : null;
+      if (!clamped) return null;
+      return {
+        x: Math.round(clamped.x / zoom),
+        y: Math.round(clamped.y / zoom),
+        width: Math.round(clamped.width / zoom),
+        height: Math.round(clamped.height / zoom),
+        dipW: clamped.width,
+        dipH: clamped.height,
+      };
+    };
+    const payload = JSON.stringify({
+      answerRect: toCss(rect),
+      scoreRect: toCss(scoreRect),
+      visible,
+    });
     try {
       await wc.executeJavaScript(`(() => {
-        const { rect, visible } = ${payload};
-        let el = document.getElementById('__cyz_roi_frame__');
-        if (!rect || !visible) {
-          if (el) el.remove();
-          return;
-        }
-        if (!el) {
-          el = document.createElement('div');
-          el.id = '__cyz_roi_frame__';
-          document.documentElement.appendChild(el);
-        }
-        el.style.cssText = [
-          'position:fixed',
-          'pointer-events:none',
-          'z-index:2147483640',
-          'box-sizing:content-box',
-          'border:2px dashed #10b981',
-          'border-radius:4px',
-          'left:' + Math.max(0, rect.x - 2) + 'px',
-          'top:' + Math.max(0, rect.y - 2) + 'px',
-          'width:' + rect.width + 'px',
-          'height:' + rect.height + 'px',
-        ].join(';');
-        el.innerHTML = '<span style="position:absolute;top:-22px;left:-2px;background:#10b981;color:#052e16;font:700 10.5px/1 system-ui,sans-serif;padding:3px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.2);">AI 读取区 ' + rect.dipW + '×' + rect.dipH + '</span>';
+        const { answerRect, scoreRect, visible } = ${payload};
+        const renderBox = (id, r, color, bgText, titlePrefix) => {
+          let el = document.getElementById(id);
+          if (!r || !visible) {
+            if (el) el.remove();
+            return;
+          }
+          if (!el) {
+            el = document.createElement('div');
+            el.id = id;
+            document.documentElement.appendChild(el);
+          }
+          el.style.cssText = [
+            'position:fixed',
+            'pointer-events:none',
+            'z-index:2147483640',
+            'box-sizing:content-box',
+            'border:2px dashed ' + color,
+            'border-radius:4px',
+            'left:' + Math.max(0, r.x - 2) + 'px',
+            'top:' + Math.max(0, r.y - 2) + 'px',
+            'width:' + r.width + 'px',
+            'height:' + r.height + 'px',
+          ].join(';');
+          el.innerHTML = '<span style="position:absolute;top:-22px;left:-2px;background:' + color + ';color:' + bgText + ';font:700 10.5px/1 system-ui,sans-serif;padding:3px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.2);">' + titlePrefix + ' ' + r.dipW + '×' + r.dipH + '</span>';
+        };
+        renderBox('__cyz_roi_frame__', answerRect, '#10b981', '#052e16', '① 答题区');
+        renderBox('__cyz_score_roi_frame__', scoreRect, '#f59e0b', '#451a03', '② 得分区');
       })()`);
     } catch {
       // ignore during navigation
     }
   }
 
+  private async resolveFrameClipMap(
+    wc: NonNullable<ReturnType<ZhixueCompanionManager['getLiveWebContents']>>,
+    scoreRoi: ZhixueRoiRect,
+  ): Promise<Map<WebFrameMain, { x: number; y: number; width: number; height: number } | null>> {
+    const map = new Map<WebFrameMain, { x: number; y: number; width: number; height: number } | null>();
+    const zoom = clampZoom(wc.getZoomFactor() || 1);
+    const clamped = this.clampRect(scoreRoi) || scoreRoi;
+    const topClip = {
+      x: clamped.x / zoom,
+      y: clamped.y / zoom,
+      width: clamped.width / zoom,
+      height: clamped.height / zoom,
+    };
+    const rootFrame = wc.mainFrame;
+    if (!rootFrame || rootFrame.isDestroyed()) return map;
+    map.set(rootFrame, topClip);
+
+    type IframeBox = { src: string; name: string; left: number; top: number; width: number; height: number };
+    const walk = async (
+      parentFrame: WebFrameMain,
+      parentClip: { x: number; y: number; width: number; height: number },
+    ) => {
+      const children = (parentFrame.frames || []).filter((f) => f && !f.isDestroyed() && !f.detached);
+      if (!children.length) return;
+      let boxes: IframeBox[] = [];
+      try {
+        boxes = (await parentFrame.executeJavaScript(`(() => {
+          const out = [];
+          const visit = (scope) => {
+            if (!scope || !scope.querySelectorAll) return;
+            for (const f of scope.querySelectorAll('iframe, frame')) {
+              const r = f.getBoundingClientRect();
+              if (r.width >= 8 && r.height >= 8) {
+                out.push({
+                  src: String(f.src || f.getAttribute('src') || ''),
+                  name: String(f.getAttribute('name') || ''),
+                  left: r.left,
+                  top: r.top,
+                  width: r.width,
+                  height: r.height,
+                });
+              }
+            }
+            for (const n of scope.querySelectorAll('*')) {
+              if (n && n.shadowRoot) visit(n.shadowRoot);
+            }
+          };
+          visit(document);
+          return out;
+        })()`)) as IframeBox[];
+      } catch {
+        boxes = [];
+      }
+
+      const largeBoxes = boxes.filter((b) => b.width >= 100 && b.height >= 60);
+      for (const child of children) {
+        const matched =
+          boxes.find((b) => b.src && b.src === child.url) ||
+          boxes.find((b) => b.src && this.frameMatchesUrl(child.url, b.src)) ||
+          boxes.find((b) => b.name && b.name === child.name) ||
+          (largeBoxes.length === 1 ? largeBoxes[0] : undefined);
+
+        if (!matched) {
+          map.set(child, parentClip);
+          await walk(child, parentClip);
+          continue;
+        }
+
+        const ix1 = Math.max(parentClip.x, matched.left);
+        const iy1 = Math.max(parentClip.y, matched.top);
+        const ix2 = Math.min(parentClip.x + parentClip.width, matched.left + matched.width);
+        const iy2 = Math.min(parentClip.y + parentClip.height, matched.top + matched.height);
+        if (ix2 <= ix1 || iy2 <= iy1) {
+          map.set(child, null);
+          continue;
+        }
+        const childClip = {
+          x: parentClip.x - matched.left,
+          y: parentClip.y - matched.top,
+          width: parentClip.width,
+          height: parentClip.height,
+        };
+        map.set(child, childClip);
+        await walk(child, childClip);
+      }
+    };
+
+    await walk(rootFrame, topClip);
+    return map;
+  }
+
   private async runCrawlAcrossFrames(
     hints?: {
+      scoreRoi?: ZhixueRoiRect | null;
       scoreGroupSelector?: string;
       scoreGroupFrameUrl?: string;
       submitSelector?: string;
@@ -815,8 +939,10 @@ export class ZhixueCompanionManager {
       throw new Error('请先打开网阅页面再探测得分选项');
     }
     const frames = this.getLiveFrames();
-    const scoreHint = hints?.scoreGroupSelector?.trim() || '';
-    const scoreHintFrame = hints?.scoreGroupFrameUrl?.trim() || '';
+    const scoreRoi = hints?.scoreRoi || null;
+    const clipMap = scoreRoi ? await this.resolveFrameClipMap(wc, scoreRoi) : null;
+    const scoreHint = scoreRoi ? '' : hints?.scoreGroupSelector?.trim() || '';
+    const scoreHintFrame = scoreRoi ? '' : hints?.scoreGroupFrameUrl?.trim() || '';
     const submitHint = hints?.submitSelector?.trim() || '';
     const submitHintFrame = hints?.submitFrameUrl?.trim() || '';
 
@@ -843,6 +969,8 @@ export class ZhixueCompanionManager {
 
     const settled = await Promise.all(
       frames.map(async (frame, idx) => {
+        const clipForFrame = clipMap ? clipMap.get(frame) : undefined;
+        if (clipMap && clipForFrame === null) return null;
         const fUrl = frame.url || '';
         const passScoreSel =
           scoreHint && (!hasMatchedScoreFrame || this.frameMatchesUrl(fUrl, scoreHintFrame))
@@ -856,6 +984,7 @@ export class ZhixueCompanionManager {
           frameKey: `f${idx}`,
           scoreGroupSelector: passScoreSel,
           submitSelector: passSubmitSel,
+          clipRect: clipForFrame || null,
           includeDiagnostics,
         });
         try {
@@ -975,7 +1104,9 @@ export class ZhixueCompanionManager {
     }
     const summary = parts.length
       ? parts.join(' · ')
-      : `已扫描 ${frameCount} 个框架但未自动发现得分控件，请进入具体阅卷页后重试，或点击“拾取得分区”`;
+      : scoreRoi
+        ? '框选得分区内未发现得分按钮或输入框，请扩大框选范围或尝试「自动探测」'
+        : `已扫描 ${frameCount} 个框架但未自动发现得分控件，请进入具体阅卷页后重试，或点击“拾取得分区”`;
 
     const crawled: ZhixueCrawledControls = {
       url: wc.getURL() || this.currentUrl,
@@ -1008,6 +1139,7 @@ export class ZhixueCompanionManager {
    * across main frame and ALL child iframes (same-origin and cross-origin) + open Shadow DOM.
    */
   async crawlControls(hints?: {
+    scoreRoi?: ZhixueRoiRect | null;
     scoreGroupSelector?: string;
     scoreGroupFrameUrl?: string;
     submitSelector?: string;
@@ -1479,6 +1611,7 @@ export class ZhixueCompanionManager {
     optionId?: string;
     frameUrl?: string;
     autoSubmit?: boolean;
+    scoreRoi?: ZhixueRoiRect | null;
     scoreGroupSelector?: string;
     scoreGroupFrameUrl?: string;
     submitSelector?: string;
@@ -1568,6 +1701,7 @@ export class ZhixueCompanionManager {
     if (!btnAttempt.applied && (Boolean(optionId) || !btnAttempt.hasScoreMarkers)) {
       recrawled = true;
       await this.crawlControls({
+        scoreRoi: params.scoreRoi,
         scoreGroupSelector: params.scoreGroupSelector,
         scoreGroupFrameUrl: params.scoreGroupFrameUrl,
         submitSelector: params.submitSelector,
@@ -1584,6 +1718,7 @@ export class ZhixueCompanionManager {
       attempt = await tryInputsAcrossFrames();
       if (!attempt.applied && !recrawled) {
         await this.crawlControls({
+          scoreRoi: params.scoreRoi,
           scoreGroupSelector: params.scoreGroupSelector,
           scoreGroupFrameUrl: params.scoreGroupFrameUrl,
           submitSelector: params.submitSelector,

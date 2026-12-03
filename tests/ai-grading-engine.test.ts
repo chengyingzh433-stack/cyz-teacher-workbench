@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { AiKeychainStore, normalizeModelsEndpoint } from '../src/main/keychain';
 import { AI_PLATFORM_LINKS, AI_PRESETS, findPlatformLinkForUrl } from '../src/shared/ai-presets';
-import { MainAiProxy } from '../src/main/ai-proxy';
+import { isPaddleOcrVlModel, MainAiProxy } from '../src/main/ai-proxy';
 import {
   analyzeRgbaInk,
   breakdownReferenceAnswer,
@@ -17,6 +17,7 @@ import {
   runScoringStage,
   verifyQuoteInText,
   type AiGateway,
+  type AiProgressEvent,
   type ImageGateResult,
 } from '../src/shared/ai-engine';
 import type { Rubric } from '../src/shared/types';
@@ -580,4 +581,137 @@ test('MainAiProxy deepseek-flash 自适应思考参数与通用自愈重试（�
   assert.equal(customOut.restoredText, 'v = 10 m/s');
   assert.equal(customPayloads[0].max_tokens, 128000);
   assert.equal('max_tokens' in customPayloads[1], false, 'Unknown thinking model retry must omit max_tokens');
+});
+
+test('PaddleOCR-VL-1.5 专属请求载荷（OCR: 前缀 / 4096 上限 / frequency_penalty 降级）、非阻塞报错与原题考点提取', async (t) => {
+  assert.equal(isPaddleOcrVlModel('PaddlePaddle/PaddleOCR-VL-1.5'), true);
+  assert.equal(isPaddleOcrVlModel('Qwen/Qwen2.5-VL-72B'), false);
+  assert.equal(isPaddleOcrVlModel('deepseek-flash'), false);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cyz-paddle-ocr-'));
+  const kc = new AiKeychainStore(dir);
+  const proxy = new MainAiProxy(kc, dir);
+  const origFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = origFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  kc.save({
+    general: { provider: 'deepseek', url: 'https://api.deepseek.com', model: 'deepseek-chat', key: 'ds-key' },
+    vision: { mode: 'inherit', url: '', model: '' },
+    judge: { mode: 'inherit', url: '', model: '' },
+    ocr: {
+      mode: 'vision-model',
+      url: 'https://api.siliconflow.cn/v1',
+      model: 'PaddlePaddle/PaddleOCR-VL-1.5',
+      key: 'sf-key',
+    },
+  });
+
+  const ocrPayloads: Array<Record<string, unknown>> = [];
+  let ocrAttempt = 0;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    ocrAttempt += 1;
+    const parsed = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    ocrPayloads.push(parsed);
+    if (ocrAttempt === 1) {
+      return new Response(JSON.stringify({ error: { message: 'unsupported field: frequency_penalty' } }), {
+        status: 400,
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: 'v = 8 m/s, a = 2 m/s^2' } }],
+      }),
+      { status: 200 },
+    );
+  }) as typeof fetch;
+
+  const ocrText = await proxy.runOcr('data:image/png;base64,AA==');
+  assert.equal(ocrText, 'v = 8 m/s, a = 2 m/s^2');
+  assert.equal(ocrAttempt, 2, 'Should retry without frequency_penalty when gateway rejects it with 400');
+
+  const firstPayload = ocrPayloads[0];
+  assert.equal(firstPayload.max_tokens, 4096, 'PaddleOCR-VL must cap max_tokens at 4096 instead of 128000');
+  assert.equal(firstPayload.frequency_penalty, 0.1, 'PaddleOCR-VL must pass frequency_penalty: 0.1 on first try');
+  assert.equal(firstPayload.temperature, 0);
+  const firstMessages = firstPayload.messages as Array<{ role: string; content: Array<{ type: string; text?: string }> }>;
+  assert.equal(firstMessages.length, 1, 'PaddleOCR-VL must send a single user turn without long Chinese system prompt');
+  assert.equal(firstMessages[0].content.find((p) => p.type === 'text')?.text, 'OCR:');
+
+  const secondPayload = ocrPayloads[1];
+  assert.equal('frequency_penalty' in secondPayload, false, '400 fallback must omit frequency_penalty');
+
+  const diagPath = proxy.getDiagnosticLogPath();
+  assert.ok(diagPath && fs.existsSync(diagPath), 'Diagnostic log file must exist');
+  const diagContent = fs.readFileSync(diagPath, 'utf8');
+  assert.ok(diagContent.includes('"event":"ocr_ok"'), 'Successful OCR must emit ocr_ok diagnostic log');
+
+  // Verify runBlindScanStage preserves VLM result & surfaces ocrError immediately when OCR fails
+  const progressEvents: AiProgressEvent[] = [];
+  const failingOcrGateway: AiGateway = {
+    getRoleModelName(role) {
+      return role === 'ocr' ? 'PaddlePaddle/PaddleOCR-VL-1.5' : 'deepseek-flash';
+    },
+    async chatCompletion() {
+      return JSON.stringify({
+        restoredText: '由牛顿第二定律 F = ma 得 a = 3 m/s²',
+        formulas: ['F = ma'],
+        legibility: 'clear',
+        legibilityNote: '书写工整',
+      });
+    },
+    async runOcr() {
+      throw new Error('辅助 OCR 请求超时（超过 35 秒）');
+    },
+  };
+
+  const scanRes = await runBlindScanStage(failingOcrGateway, {
+    imageDataUrls: ['data:image/png;base64,AA=='],
+    imageGate: clearGate,
+    onProgress: (ev) => progressEvents.push(ev),
+  });
+  assert.equal(scanRes.restoredText, '由牛顿第二定律 F = ma 得 a = 3 m/s²');
+  assert.equal(scanRes.ocr.enabled, false, 'Failed OCR must not pretend OCR enabled');
+  assert.equal(scanRes.ocr.ocrError, '辅助 OCR 请求超时（超过 35 秒）');
+  assert.equal(scanRes.ocr.conflicts.length, 0, 'Failed OCR must NOT generate phantom conflict highlights');
+  assert.ok(progressEvents.some((e) => e.stage === 'vlm' && e.status === 'done'));
+  assert.ok(progressEvents.some((e) => e.stage === 'ocr' && e.status === 'error'));
+
+  // Verify breakdownReferenceAnswer supports questionImages + referenceImages & extracts knowledgePoints
+  const breakdownEvents: AiProgressEvent[] = [];
+  let sawBothImageTurns = false;
+  const bdGateway: AiGateway = {
+    getRoleModelName() {
+      return 'mock-vl';
+    },
+    async chatCompletion(_role, messages) {
+      const serialized = JSON.stringify(messages);
+      sawBothImageTurns =
+        serialized.includes('QUESTION_IMG') && serialized.includes('ANSWER_IMG');
+      return JSON.stringify({
+        questionText: '质量为 2kg 的物体从静止开始加速',
+        knowledgePoints: ['动能定理', '牛顿第二定律'],
+        referenceAnswer: 'F = ma = 6 N',
+        criteria: [{ unitLabel: '全题', unitMax: '6', description: '写出牛顿第二定律', maxScore: '6', stepScore: '1' }],
+      });
+    },
+    async runOcr() {
+      return null;
+    },
+  };
+  const bdRes = await breakdownReferenceAnswer(bdGateway, {
+    prompt: '',
+    questionImages: ['data:image/png;base64,QUESTION_IMG'],
+    referenceAnswer: '',
+    referenceImages: ['data:image/png;base64,ANSWER_IMG'],
+    totalScoreHint: '6',
+    onProgress: (ev) => breakdownEvents.push(ev),
+  });
+  assert.equal(sawBothImageTurns, true, 'Must forward both questionImages and referenceImages to vision model');
+  assert.equal(bdRes.questionText, '质量为 2kg 的物体从静止开始加速');
+  assert.deepEqual(bdRes.knowledgePoints, ['动能定理', '牛顿第二定律']);
+  assert.equal(bdRes.criteria.length, 1);
+  assert.ok(breakdownEvents.some((e) => e.op === 'breakdown' && e.status === 'done'));
 });

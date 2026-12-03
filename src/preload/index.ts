@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { AiProgressEvent } from '../shared/ai-engine';
 import type { WorkbenchApi } from '../shared/ipc';
 import type { UpdateState, ZhixueState } from '../shared/types';
 
@@ -6,7 +7,7 @@ declare const __APP_VERSION__: string;
 
 const api: WorkbenchApi = {
   platform: process.platform,
-  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.6',
+  appVersion: typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.4.7',
   openExternal: (url) => ipcRenderer.invoke('app:openExternal', url),
   readClipboardImage: () => ipcRenderer.invoke('app:readClipboardImage'),
 
@@ -117,6 +118,16 @@ const api: WorkbenchApi = {
     runScoring: (params) => ipcRenderer.invoke('ai:runScoring', params),
     chatExamTutor: (params) => ipcRenderer.invoke('ai:chatExamTutor', params),
     generateHomeroomMaterial: (params) => ipcRenderer.invoke('ai:generateHomeroomMaterial', params),
+    cancelActive: () => ipcRenderer.invoke('ai:cancelActive'),
+    onProgress: (cb) => {
+      const listener = (_event: Electron.IpcRendererEvent, payload: AiProgressEvent) => {
+        cb(payload);
+      };
+      ipcRenderer.on('ai:progress', listener);
+      return () => {
+        ipcRenderer.removeListener('ai:progress', listener);
+      };
+    },
     getDiagnosticLogs: () => ipcRenderer.invoke('ai:getDiagnosticLogs'),
     openDiagnosticLog: () => ipcRenderer.invoke('ai:openDiagnosticLog'),
   },
@@ -175,9 +186,10 @@ const api: WorkbenchApi = {
     captureRegion: (rect) => ipcRenderer.invoke('zhixue:captureRegion', rect),
     getSiteProfile: (url) => ipcRenderer.invoke('zhixue:getSiteProfile', url),
     saveSiteProfile: (patch) => ipcRenderer.invoke('zhixue:saveSiteProfile', patch),
-    pickRegion: () => ipcRenderer.invoke('zhixue:pickRegion'),
+    pickRegion: (kind) => ipcRenderer.invoke('zhixue:pickRegion', kind),
     cancelPickRegion: () => ipcRenderer.invoke('zhixue:cancelPickRegion'),
-    setRoiHighlight: (rect, visible) => ipcRenderer.invoke('zhixue:setRoiHighlight', rect, visible),
+    setRoiHighlight: (rect, visible, scoreRect) =>
+      ipcRenderer.invoke('zhixue:setRoiHighlight', rect, visible, scoreRect),
     crawlControls: (hints) => ipcRenderer.invoke('zhixue:crawlControls', hints),
     pickElement: (role) => ipcRenderer.invoke('zhixue:pickElement', role),
     cancelPickElement: () => ipcRenderer.invoke('zhixue:cancelPickElement'),

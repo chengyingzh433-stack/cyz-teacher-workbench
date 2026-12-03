@@ -66,6 +66,45 @@ export function isLikelyReasoningModel(model: string): boolean {
   );
 }
 
+export function isPaddleOcrVlModel(model: string): boolean {
+  return /paddleocr[-_]?vl/i.test(model);
+}
+
+export function isDedicatedOcrModel(model: string): boolean {
+  return /paddleocr[-_]?vl|deepseek-ocr|qwen.*ocr|got-ocr/i.test(model);
+}
+
+const DEFAULT_CHAT_TIMEOUT_MS = 95_000;
+const OCR_TIMEOUT_MS = 35_000;
+
+function withTimeoutSignal(
+  external: AbortSignal | undefined,
+  timeoutMs: number,
+): { signal: AbortSignal; didTimeout: () => boolean; cleanup: () => void } {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) {
+      controller.abort();
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut && !(external?.aborted),
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
 function parseRetryMaxTokensFrom400(msg: string, currentMax: number | undefined): number | undefined | null {
   if (currentMax === undefined || !/max_tokens|max_completion_tokens|valid range|too large|must be <=/i.test(msg)) {
     return null;
@@ -294,6 +333,16 @@ export class MainAiProxy implements AiGateway {
     return this.logPath;
   }
 
+  getRoleModelName(role: 'vision' | 'judge' | 'ocr'): string {
+    if (role === 'ocr') {
+      const o = this.keychain.resolveOcr();
+      if (o.mode === 'off') return 'off';
+      if (o.mode === 'vision-model') return o.model || '未命名 OCR 模型';
+      return 'HTTP OCR';
+    }
+    return this.keychain.resolveChatRole(role).model;
+  }
+
   logDiagnostic(entry: AiDiagnosticEntry): void {
     if (!this.logPath) return;
     try {
@@ -408,11 +457,13 @@ export class MainAiProxy implements AiGateway {
       maxTokens?: number;
       temperature?: number;
       reasoningEffort?: 'none' | 'low' | 'high';
+      timeoutMs?: number;
     } = {},
   ): Promise<string> {
     const resolved = this.keychain.resolveChatRole(role);
     const isDsEndpoint = isDeepSeekEndpoint(resolved.endpoint);
     const isDsFlash = isDeepSeekFlashModel(resolved.model);
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_CHAT_TIMEOUT_MS;
 
     let reqMaxTokens: number | undefined = opts.maxTokens ?? DEFAULT_AI_MAX_TOKENS;
     let reqReasoningEffort: 'none' | 'low' | 'high' | undefined =
@@ -438,6 +489,7 @@ export class MainAiProxy implements AiGateway {
     for (let attempt = 0; attempt < 2; attempt++) {
       const attemptStartedAt = Date.now();
       const payload = buildPayload(reqMaxTokens, reqReasoningEffort);
+      const tSig = withTimeoutSignal(opts.signal, timeoutMs);
 
       let raw = '';
       try {
@@ -445,10 +497,30 @@ export class MainAiProxy implements AiGateway {
           method: 'POST',
           headers,
           body: payload,
-          signal: opts.signal,
+          signal: tSig.signal,
         });
         raw = await readBoundedText(response, 2 * 1024 * 1024);
+        tSig.cleanup();
       } catch (err) {
+        tSig.cleanup();
+        if (tSig.didTimeout()) {
+          const timeoutErr = new AppError(
+            'AI_TIMEOUT',
+            `模型（${resolved.model}）请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒），请重试或切换更快的模型`,
+          );
+          this.logDiagnostic({
+            event: 'chat_timeout',
+            role,
+            model: resolved.model,
+            endpoint,
+            durationMs: Date.now() - attemptStartedAt,
+            hasImages,
+            maxTokens: reqMaxTokens,
+            reasoningEffort: reqReasoningEffort,
+            error: timeoutErr.message,
+          });
+          throw timeoutErr;
+        }
         if ((err as Error).name === 'AbortError') throw err;
         const msg = (err as Error).message || String(err);
         const statusMatch = msg.match(/HTTP (\d{3})/);
@@ -632,25 +704,39 @@ export class MainAiProxy implements AiGateway {
       if (o.key) headers.Authorization = `Bearer ${o.key}`;
       const isDsEndpoint = isDeepSeekEndpoint(endpoint);
       const isDsFlash = isDeepSeekFlashModel(o.model);
-      let reqMaxTokens: number | undefined = DEFAULT_AI_MAX_TOKENS;
+      const isPaddle = isPaddleOcrVlModel(o.model);
+      const isDedicated = isDedicatedOcrModel(o.model);
+      let reqMaxTokens: number | undefined = isDedicated ? 4096 : DEFAULT_AI_MAX_TOKENS;
+      let reqFreqPenalty: number | undefined = isDedicated ? 0.1 : undefined;
       let reqReasoningEffort: 'none' | undefined = isDsEndpoint && isDsFlash ? 'none' : undefined;
-      const ocrMessages = [
-        {
-          role: 'system',
-          content:
-            '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
-        },
-        {
-          role: 'user',
-          content: [
-            { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
-            { type: 'image_url', image_url: { url: imageDataUrl } },
-          ],
-        },
-      ];
+      const ocrMessages = isPaddle
+        ? [
+            {
+              role: 'user',
+              content: [
+                { type: 'image_url', image_url: { url: imageDataUrl } },
+                { type: 'text', text: 'OCR:' },
+              ],
+            },
+          ]
+        : [
+            {
+              role: 'system',
+              content:
+                '你是纯文字与数学/物理公式 OCR 抄录工具。请严格逐字逐符号抄录图片中手写内容，原样保留数字、小数点、正负号、单位和公式，严禁改正学生错误，不要输出解释。',
+            },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: '请逐字抄录此图中的全部手写文字与公式：' },
+                { type: 'image_url', image_url: { url: imageDataUrl } },
+              ],
+            },
+          ];
 
       for (let attempt = 0; attempt < 2; attempt++) {
         const startedAt = Date.now();
+        const tSig = withTimeoutSignal(signal, OCR_TIMEOUT_MS);
         const ocrBody: Record<string, unknown> = {
           model: o.model,
           stream: false,
@@ -658,26 +744,63 @@ export class MainAiProxy implements AiGateway {
           messages: ocrMessages,
         };
         if (reqMaxTokens !== undefined) ocrBody.max_tokens = reqMaxTokens;
+        if (reqFreqPenalty !== undefined) ocrBody.frequency_penalty = reqFreqPenalty;
         if (reqReasoningEffort !== undefined) ocrBody.reasoning_effort = reqReasoningEffort;
         try {
           const response = await fetch(endpoint, {
             method: 'POST',
             headers,
-            signal,
+            signal: tSig.signal,
             body: JSON.stringify(ocrBody),
           });
           const raw = await readBoundedText(response, 2 * 1024 * 1024);
+          tSig.cleanup();
           const extracted = extractChatResponse(raw);
-          if (!extracted.content.trim()) {
+          const text = extracted.content.trim();
+          if (!text) {
             throw new AppError('AI_FORMAT', '辅助 OCR 模型返回内容为空');
           }
-          return extracted.content.trim();
+          this.logDiagnostic({
+            event: 'ocr_ok',
+            role: 'ocr',
+            model: o.model,
+            endpoint: safeEndpointLabel(endpoint),
+            status: 200,
+            durationMs: Date.now() - startedAt,
+            finishReason: extracted.finishReason,
+            hasImages: true,
+            maxTokens: reqMaxTokens,
+            contentLen: text.length,
+          });
+          return text;
         } catch (err) {
+          tSig.cleanup();
+          if (tSig.didTimeout()) {
+            const timeoutErr = new AppError(
+              'OCR_TIMEOUT',
+              `辅助 OCR（${o.model || 'HTTP OCR'}）响应超时（超过 ${Math.round(OCR_TIMEOUT_MS / 1000)} 秒）`,
+            );
+            this.logDiagnostic({
+              event: 'ocr_error',
+              role: 'ocr',
+              model: o.model,
+              endpoint: safeEndpointLabel(endpoint),
+              durationMs: Date.now() - startedAt,
+              hasImages: true,
+              maxTokens: reqMaxTokens,
+              error: timeoutErr.message,
+            });
+            throw timeoutErr;
+          }
           if ((err as Error).name === 'AbortError') throw err;
           const msg = (err as Error).message || String(err);
           const statusMatch = msg.match(/HTTP (\d{3})/);
           const statusCode = statusMatch ? Number(statusMatch[1]) : undefined;
           if (attempt === 0 && statusCode === 400) {
+            if (reqFreqPenalty !== undefined && /frequency_penalty|unrecognized|unknown/i.test(msg)) {
+              reqFreqPenalty = undefined;
+              continue;
+            }
             if (reqReasoningEffort !== undefined && /reasoning_effort|thinking|unrecognized|unknown/i.test(msg)) {
               reqReasoningEffort = undefined;
               continue;
@@ -693,6 +816,7 @@ export class MainAiProxy implements AiGateway {
             role: 'ocr',
             model: o.model,
             endpoint: safeEndpointLabel(endpoint),
+            status: statusCode,
             durationMs: Date.now() - startedAt,
             hasImages: true,
             maxTokens: reqMaxTokens,
@@ -709,20 +833,51 @@ export class MainAiProxy implements AiGateway {
     if (o.key) headers.Authorization = `Bearer ${o.key}`;
     const rawBase64 = imageDataUrl.includes(',') ? imageDataUrl.split(',')[1] : imageDataUrl;
     const startedAt = Date.now();
+    const tSig = withTimeoutSignal(signal, OCR_TIMEOUT_MS);
     try {
       const response = await fetch(endpoint, {
         method: 'POST',
         headers,
-        signal,
+        signal: tSig.signal,
         body: JSON.stringify({ image: imageDataUrl, image_base64: rawBase64 }),
       });
       const raw = await readBoundedText(response, 2 * 1024 * 1024);
-      return extractOcrText(raw);
+      tSig.cleanup();
+      const text = extractOcrText(raw);
+      this.logDiagnostic({
+        event: 'ocr_ok',
+        role: 'ocr',
+        model: 'HTTP OCR',
+        endpoint: safeEndpointLabel(endpoint),
+        status: 200,
+        durationMs: Date.now() - startedAt,
+        hasImages: true,
+        contentLen: text.length,
+      });
+      return text;
     } catch (err) {
+      tSig.cleanup();
+      if (tSig.didTimeout()) {
+        const timeoutErr = new AppError(
+          'OCR_TIMEOUT',
+          `辅助 OCR（HTTP OCR）响应超时（超过 ${Math.round(OCR_TIMEOUT_MS / 1000)} 秒）`,
+        );
+        this.logDiagnostic({
+          event: 'ocr_error',
+          role: 'ocr',
+          model: 'HTTP OCR',
+          endpoint: safeEndpointLabel(endpoint),
+          durationMs: Date.now() - startedAt,
+          hasImages: true,
+          error: timeoutErr.message,
+        });
+        throw timeoutErr;
+      }
       if ((err as Error).name !== 'AbortError') {
         this.logDiagnostic({
           event: 'ocr_error',
           role: 'ocr',
+          model: 'HTTP OCR',
           endpoint: safeEndpointLabel(endpoint),
           durationMs: Date.now() - startedAt,
           hasImages: true,

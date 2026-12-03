@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
 import {
+  buildCrawlFrameScript,
   parseScoreButtonLabel,
   scoreOptionCluster,
 } from '../src/main/zhixue-crawl-utils';
@@ -238,4 +240,133 @@ test('参考答案图片拆点：支持纯图片视觉识图，并在纯文本�
       return true;
     },
   );
+});
+
+test('buildCrawlFrameScript clipRect：按框选得分区坐标剪枝，忽略框外题号/分页按钮', () => {
+  type FakeRect = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  type FakeEl = {
+    nodeType: number;
+    id: string;
+    tagName: string;
+    innerText: string;
+    textContent: string;
+    childNodes: Array<{ nodeType: number; nodeValue: string }>;
+    children: FakeEl[];
+    disabled: boolean;
+    isContentEditable: boolean;
+    parentElement: FakeEl | null;
+    parentNode: FakeEl | null;
+    ownerDocument: unknown;
+    shadowRoot: null;
+    className: string;
+    title: string;
+    _rect: FakeRect;
+    getBoundingClientRect: () => FakeRect;
+    getAttribute: (k: string) => string | null;
+    setAttribute: () => void;
+    removeAttribute: () => void;
+    closest: () => null;
+    matches: (sel: string) => boolean;
+    contains: (other: unknown) => boolean;
+    dispatchEvent: () => boolean;
+    click: () => void;
+  };
+
+  const fakeWindow = {
+    location: { href: 'https://example.test/marking' },
+    getComputedStyle: () => ({
+      display: 'inline-flex',
+      visibility: 'visible',
+      opacity: '1',
+      cursor: 'pointer',
+      pointerEvents: 'auto',
+    }),
+  };
+
+  const fakeDoc: {
+    defaultView: typeof fakeWindow;
+    querySelector: () => null;
+    querySelectorAll: (sel: string) => FakeEl[];
+  } = {
+    defaultView: fakeWindow,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const makeButton = (label: string, x: number, y: number, w = 36, h = 28): FakeEl => {
+    const rect: FakeRect = { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h };
+    const el: FakeEl = {
+      nodeType: 1,
+      id: '',
+      tagName: 'BUTTON',
+      innerText: label,
+      textContent: label,
+      childNodes: [{ nodeType: 3, nodeValue: label }],
+      children: [],
+      disabled: false,
+      isContentEditable: false,
+      parentElement: null,
+      parentNode: null,
+      ownerDocument: fakeDoc,
+      shadowRoot: null,
+      className: 'btn',
+      title: '',
+      _rect: rect,
+      getBoundingClientRect: () => rect,
+      getAttribute: () => null,
+      setAttribute: () => {},
+      removeAttribute: () => {},
+      closest: () => null,
+      matches: () => false,
+      contains: (other) => other === el,
+      dispatchEvent: () => true,
+      click: () => {},
+    };
+    return el;
+  };
+
+  // Page has distractor buttons at x=20..90 AND real score buttons inside clipRect x=420..560
+  const outsideBtn1 = makeButton('12', 20, 20);
+  const outsideBtn2 = makeButton('13', 65, 20);
+  const insideBtn0 = makeButton('0', 420, 120);
+  const insideBtn1 = makeButton('1', 465, 120);
+  const insideBtn2 = makeButton('2', 510, 120);
+  const submitInside = makeButton('提交', 450, 175, 80, 32);
+
+  const allElements = [outsideBtn1, outsideBtn2, insideBtn0, insideBtn1, insideBtn2, submitInside];
+  fakeDoc.querySelectorAll = (sel: string) => {
+    if (sel.includes('data-cyz-') || sel.includes('input') && !sel.includes('button')) return [];
+    return allElements;
+  };
+
+  const script = buildCrawlFrameScript({
+    frameKey: 'f-test',
+    clipRect: { x: 400, y: 100, width: 220, height: 140 },
+  });
+
+  const sandbox = {
+    location: { href: 'https://example.test/marking' },
+    getComputedStyle: fakeWindow.getComputedStyle,
+    window: fakeWindow,
+    document: fakeDoc,
+    ShadowRoot: undefined,
+    CSS: { escape: (s: string) => s },
+    Map,
+    Set,
+    Array,
+    Math,
+    Number,
+    String,
+    RegExp,
+    Boolean,
+  };
+
+  const result = vm.runInNewContext(script, sandbox) as {
+    scoreOptions: Array<{ label: string; value: number | null }>;
+    submitButton: { label: string } | null;
+  };
+
+  const labels = Array.from(result.scoreOptions, (o) => o.label);
+  assert.deepEqual(labels, ['0', '1', '2'], 'clipRect must retain score buttons inside box and exclude outside buttons');
+  assert.equal(result.submitButton?.label, '提交');
 });

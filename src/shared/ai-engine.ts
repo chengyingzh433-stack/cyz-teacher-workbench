@@ -21,14 +21,30 @@ export interface AiDiagnosticEntry {
   rawPreview?: string;
 }
 
+export interface AiProgressEvent {
+  op: 'breakdown' | 'blind-scan' | 'scoring';
+  stage: 'vlm' | 'ocr' | 'scoring' | 'breakdown';
+  status: 'running' | 'done' | 'error' | 'skipped';
+  model?: string;
+  elapsedMs?: number;
+  detail?: string;
+}
+
 export interface AiGateway {
   chatCompletion(
     role: 'vision' | 'judge',
     messages: unknown[],
-    opts?: { signal?: AbortSignal; maxTokens?: number; temperature?: number; reasoningEffort?: 'none' | 'low' | 'high' },
+    opts?: {
+      signal?: AbortSignal;
+      maxTokens?: number;
+      temperature?: number;
+      reasoningEffort?: 'none' | 'low' | 'high';
+      timeoutMs?: number;
+    },
   ): Promise<string>;
   runOcr(imageDataUrl: string, signal?: AbortSignal): Promise<string | null>;
   logDiagnostic?(entry: AiDiagnosticEntry): void;
+  getRoleModelName?(role: 'vision' | 'judge' | 'ocr'): string;
 }
 
 export type Legibility = 'clear' | 'minor_edits' | 'messy' | 'illegible' | 'blank' | 'truncated';
@@ -67,6 +83,7 @@ export type TokenDiff = {
 export type OcrComparison = {
   enabled: boolean;
   ocrText: string;
+  ocrError?: string;
   agreementScore: number;
   matchedTokens: string[];
   conflicts: TokenDiff[];
@@ -126,6 +143,8 @@ export type DraftCriterion = {
 };
 
 export type BreakdownResult = {
+  questionText: string;
+  knowledgePoints: string[];
   referenceAnswer: string;
   criteria: DraftCriterion[];
 };
@@ -709,7 +728,12 @@ export function computeObjectiveConfidence(params: {
   // Signal 1: VLM × OCR consistency (0–40)
   const ocrScore = scan.ocr.agreementScore;
   if (!scan.ocr.enabled) {
-    applyCap(82, '未开启 OCR 交叉核对（单路封顶 82%）');
+    applyCap(
+      82,
+      scan.ocr.ocrError
+        ? '辅助 OCR 调用失败，已退回单路识别（封顶 82%）'
+        : '未开启 OCR 交叉核对（单路封顶 82%）',
+    );
   } else if (scan.ocr.hasCriticalConflict) {
     applyCap(65, 'VLM 与 OCR 存在关键数值/单位分歧（封顶 65%）');
   }
@@ -808,14 +832,16 @@ export function computeObjectiveConfidence(params: {
 }
 
 function normalizeBreakdownPayload(parsed: unknown): {
+  questionText: string;
+  knowledgePoints: string[];
   referenceAnswer: string;
   criteriaRaw: unknown[];
 } {
   if (Array.isArray(parsed)) {
-    return { referenceAnswer: '', criteriaRaw: parsed };
+    return { questionText: '', knowledgePoints: [], referenceAnswer: '', criteriaRaw: parsed };
   }
   if (!parsed || typeof parsed !== 'object') {
-    return { referenceAnswer: '', criteriaRaw: [] };
+    return { questionText: '', knowledgePoints: [], referenceAnswer: '', criteriaRaw: [] };
   }
   const root = parsed as Record<string, unknown>;
   let obj = root;
@@ -843,44 +869,100 @@ function normalizeBreakdownPayload(parsed: unknown): {
       }
     }
   }
-  const pickRef = (r: Record<string, unknown>): string => {
-    for (const k of ['referenceAnswer', 'reference_answer', 'answer', 'restoredText']) {
+  const pickText = (r: Record<string, unknown>, keys: string[]): string => {
+    for (const k of keys) {
       if (typeof r[k] === 'string' && (r[k] as string).trim()) {
         return (r[k] as string).trim();
       }
     }
     return '';
   };
-  const referenceAnswer = pickRef(obj) || pickRef(root);
-  return { referenceAnswer, criteriaRaw: criteriaRaw || [] };
+  const pickKnowledgePoints = (r: Record<string, unknown>): string[] => {
+    for (const k of ['knowledgePoints', 'knowledge_points', 'topics', 'concepts', 'keyPoints', 'knowledge']) {
+      const val = r[k];
+      let rawList: string[] = [];
+      if (Array.isArray(val)) {
+        rawList = val.map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            return String(rec.name ?? rec.title ?? rec.label ?? '');
+          }
+          return String(item ?? '');
+        });
+      } else if (typeof val === 'string' && val.trim()) {
+        rawList = val.split(/[，,、；;|\n]+/);
+      }
+      if (rawList.length) {
+        const out: string[] = [];
+        const seen = new Set<string>();
+        for (const item of rawList) {
+          const clean = item.trim().slice(0, 40);
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            out.push(clean);
+          }
+          if (out.length >= 10) break;
+        }
+        if (out.length) return out;
+      }
+    }
+    return [];
+  };
+  const questionText =
+    pickText(obj, ['questionText', 'question_text', 'stem', 'prompt', 'question']) ||
+    pickText(root, ['questionText', 'question_text', 'stem', 'prompt', 'question']);
+  const referenceAnswer =
+    pickText(obj, ['referenceAnswer', 'reference_answer', 'answer', 'restoredText']) ||
+    pickText(root, ['referenceAnswer', 'reference_answer', 'answer', 'restoredText']);
+  const kpObj = pickKnowledgePoints(obj);
+  const knowledgePoints = kpObj.length ? kpObj : pickKnowledgePoints(root);
+  return { questionText, knowledgePoints, referenceAnswer, criteriaRaw: criteriaRaw || [] };
 }
 
-/** Reference answer (text and/or image) -> AI one-click rubric scoring points breakdown. */
+/** Question + Reference answer (text and/or images) -> AI knowledge points & scoring points breakdown. */
 export async function breakdownReferenceAnswer(
   gateway: AiGateway,
-  params: { prompt: string; referenceAnswer: string; referenceImages: string[]; totalScoreHint?: string },
+  params: {
+    prompt: string;
+    questionImages?: string[];
+    referenceAnswer: string;
+    referenceImages: string[];
+    totalScoreHint?: string;
+    onProgress?: (ev: AiProgressEvent) => void;
+  },
   signal?: AbortSignal,
 ): Promise<BreakdownResult> {
-  const hasImages = params.referenceImages.length > 0;
-  if (!params.referenceAnswer.trim() && !hasImages) {
-    throw new AppError('GRADING', '请先粘贴参考答案文字或上传参考答案图片，再点击 AI 拆解');
+  const questionImages = params.questionImages || [];
+  const hasQuestionImages = questionImages.length > 0;
+  const hasRefImages = params.referenceImages.length > 0;
+  const hasImages = hasQuestionImages || hasRefImages;
+  if (!params.referenceAnswer.trim() && !hasRefImages && !params.prompt.trim() && !hasQuestionImages) {
+    throw new AppError('GRADING', '请先粘贴参考答案文字或上传原题/参考答案图片，再识别考点并拆得分点');
   }
+
   const sys =
-    '你是资深中学理科阅卷教研员。请把参考答案（无论是纯文字还是截图/手写照片）拆解为清晰、可独立判定、互不重叠的「得分点清单」。' +
+    '你是资深中学理科阅卷教研员。请结合「原题」与「参考答案」（无论是纯文字还是截图/手写照片），提炼考查知识点并拆解为清晰、可独立判定、互不重叠的「得分点清单」。' +
     '严格输出纯 JSON（不要加多余解释），格式如下：\n' +
-    '{"referenceAnswer":"整理后的完整参考答案","criteria":[{"unitLabel":"第 1 小题","unitMax":"6","description":"写出牛顿第二定律 F=ma（等价表达式亦可）","maxScore":"2","stepScore":"1","exclusiveGroup":""}]}\n' +
+    '{"questionText":"整理后的完整原题题干（无原题则留空）","knowledgePoints":["牛顿第二定律","动能定理"],"referenceAnswer":"整理后的完整参考答案","criteria":[{"unitLabel":"第 1 小题","unitMax":"6","description":"写出牛顿第二定律 F=ma（等价表达式亦可）","maxScore":"2","stepScore":"1","exclusiveGroup":""}]}\n' +
     '要求：\n' +
-    '1) 若附带参考答案图片，必须先完整、准确识别图片中的全部公式、物理符号、单位、数值计算过程及分值标注（如“（2分）”“……1分”“① 2分”），逐条整理写入 referenceAnswer，绝不遗漏图片中的关键步骤；\n' +
-    '2) 每个得分点对应明确步骤/公式/结论，优先严格遵循原答案截图中的分段给分标注；\n' +
-    '3) 同题若含多小题请分别用 unitLabel 区分，且同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；\n' +
+    '1) 若附带原题图片/文字，整理题干写入 questionText，并在 knowledgePoints 输出 1~6 个精准核心物理/理科考点名称（短语）；\n' +
+    '2) 若附带参考答案图片，必须完整、准确识别图片中的全部公式、物理符号、单位、数值计算过程及分值标注（如“（2分）”“……1分”“① 2分”），逐条整理写入 referenceAnswer；\n' +
+    '3) 每个得分点对应明确步骤/公式/结论，优先严格遵循原答案截图中的分段给分标注；同一 unitLabel 下所有非互斥得分点 maxScore 之和严格等于 unitMax；\n' +
     '4) 分值必须是合法非负数字（如 1、2、0.5），stepScore 通常为 0.5 或 1；\n' +
     '5) JSON 字符串内如包含公式反斜杠请写成双反斜杠（如 \\\\frac、\\\\Delta）或改用 Unicode 数学符号（×、÷、²、Δ、θ、√），且仅输出单个纯 JSON 对象，不要附加前后解释性文字；\n' +
     '6) 若图片/原文分值标注与参考总分提示不一致，一律以图片/原文标注为准，不要反复纠结，直接简洁输出纯 JSON。';
   const userText = [
-    params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
+    params.prompt.trim()
+      ? `【原题题干文字】\n${params.prompt.trim()}`
+      : hasQuestionImages
+        ? '【原题】见下方附带的原题截图，请识别原题题干并提炼考点。'
+        : '',
     params.referenceAnswer.trim()
       ? `【参考答案文字】\n${params.referenceAnswer.trim()}`
-      : '【参考答案】请仔细识别下方参考答案图片中的完整文字、公式与给分标注，整理输出 referenceAnswer 并拆解为得分点清单。',
+      : hasRefImages
+        ? '【参考答案】请仔细识别下方参考答案图片中的完整文字、公式与给分标注，整理输出 referenceAnswer 并拆解为得分点清单。'
+        : '【参考答案】若未单独附答案文本，请结合原题给出标准解答要点、总分估算与得分点清单。',
     params.totalScoreHint
       ? `【参考总分提示（仅供参考）】${params.totalScoreHint} 分；若图片或参考答案原文已标出各步分值或总分，一律以图片/原文标注为准，无需纠结差异。`
       : '',
@@ -891,16 +973,41 @@ export async function breakdownReferenceAnswer(
   const userContent = hasImages
     ? [
         { type: 'text', text: userText },
-        ...params.referenceImages.slice(0, 4).map((url) => ({ type: 'image_url', image_url: { url } })),
+        ...(hasQuestionImages
+          ? [
+              { type: 'text', text: '【原题图片（据此整理 questionText 并识别 knowledgePoints）】' },
+              ...questionImages.slice(0, 4).map((url) => ({ type: 'image_url', image_url: { url } })),
+            ]
+          : []),
+        ...(hasRefImages
+          ? [
+              { type: 'text', text: '【参考答案/评分标准图片（据此识别 referenceAnswer 与 criteria）】' },
+              ...params.referenceImages.slice(0, 4).map((url) => ({ type: 'image_url', image_url: { url } })),
+            ]
+          : []),
       ]
     : userText;
 
+  const primaryRole = hasImages ? 'vision' : 'judge';
+  const primaryModel = gateway.getRoleModelName?.(primaryRole) || (hasImages ? '视觉模型' : '推理模型');
+  const judgeModel = gateway.getRoleModelName?.('judge') || '推理模型';
+  const startedAt = Date.now();
+  params.onProgress?.({
+    op: 'breakdown',
+    stage: 'breakdown',
+    status: 'running',
+    model: primaryModel,
+    detail: hasImages ? '正在识图识别原题考点与答案得分点…' : '正在提炼考点并拆解得分点…',
+  });
+
   let usedOcrFallback = false;
+  const ocrSourceImages = [...(hasQuestionImages ? questionImages.slice(0, 2) : []), ...params.referenceImages.slice(0, 4)];
   const runOcrFallback = async (): Promise<string> => {
     usedOcrFallback = true;
+    if (!ocrSourceImages.length) return '';
     const ocrTexts = (
       await Promise.all(
-        params.referenceImages.slice(0, 4).map(async (url) => {
+        ocrSourceImages.map(async (url) => {
           try {
             return await gateway.runOcr(url, signal);
           } catch (ocrErr) {
@@ -913,7 +1020,7 @@ export async function breakdownReferenceAnswer(
     if (!ocrTexts.length) return '';
     const ocrUserText = [
       userText,
-      `【由辅助 OCR 识别出的参考答案图片文字与公式】\n${ocrTexts.join('\n\n')}`,
+      `【由辅助 OCR 识别出的图片文字与公式】\n${ocrTexts.join('\n\n')}`,
     ].join('\n\n');
     return gateway.chatCompletion(
       'judge',
@@ -925,157 +1032,189 @@ export async function breakdownReferenceAnswer(
     );
   };
 
-  let raw: string;
   try {
-    raw = await gateway.chatCompletion(
-      hasImages ? 'vision' : 'judge',
-      [
-        { role: 'system', content: sys },
-        { role: 'user', content: userContent },
-      ],
-      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.1, reasoningEffort: 'low' },
-    );
-  } catch (err) {
-    if ((err as Error).name === 'AbortError' || !hasImages) throw err;
-    // Fallback: if configured primary/vision model is text-only or failed, extract text via auxiliary OCR then use judge
-    const ocrRaw = await runOcrFallback();
-    if (!ocrRaw) throw err;
-    raw = ocrRaw;
-  }
-
-  const parseOrThrow = (candidateRaw: string) => {
-    const parsed = extractJsonObject<unknown>(candidateRaw);
-    const norm = normalizeBreakdownPayload(parsed);
-    if (!norm.criteriaRaw.length) {
-      throw new AppError('AI_FORMAT', 'AI 未能拆出有效得分点，请补充参考答案后重试');
+    let raw: string;
+    try {
+      raw = await gateway.chatCompletion(
+        primaryRole,
+        [
+          { role: 'system', content: sys },
+          { role: 'user', content: userContent },
+        ],
+        { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0.1, reasoningEffort: 'low' },
+      );
+    } catch (err) {
+      if ((err as Error).name === 'AbortError' || !hasImages) throw err;
+      // Fallback: if configured primary/vision model is text-only or failed, extract text via auxiliary OCR then use judge
+      const ocrRaw = await runOcrFallback();
+      if (!ocrRaw) throw err;
+      raw = ocrRaw;
     }
-    return norm;
-  };
 
-  let norm: { referenceAnswer: string; criteriaRaw: unknown[] };
-  try {
-    norm = parseOrThrow(raw);
-  } catch (firstErr) {
-    if ((firstErr as Error).name === 'AbortError') throw firstErr;
-    gateway.logDiagnostic?.({
-      event: 'format_error',
-      stage: 'breakdownReferenceAnswer',
-      hasImages,
-      error: (firstErr as Error).message,
-      rawPreview: raw.slice(0, 600),
+    const parseOrThrow = (candidateRaw: string) => {
+      const parsed = extractJsonObject<unknown>(candidateRaw);
+      const norm = normalizeBreakdownPayload(parsed);
+      if (!norm.criteriaRaw.length) {
+        throw new AppError('AI_FORMAT', 'AI 未能拆出有效得分点，请补充参考答案后重试');
+      }
+      return norm;
+    };
+
+    let norm: {
+      questionText: string;
+      knowledgePoints: string[];
+      referenceAnswer: string;
+      criteriaRaw: unknown[];
+    } = { questionText: '', knowledgePoints: [], referenceAnswer: '', criteriaRaw: [] };
+
+    try {
+      norm = parseOrThrow(raw);
+    } catch (firstErr) {
+      if ((firstErr as Error).name === 'AbortError') throw firstErr;
+      gateway.logDiagnostic?.({
+        event: 'format_error',
+        stage: 'breakdownReferenceAnswer',
+        hasImages,
+        error: (firstErr as Error).message,
+        rawPreview: raw.slice(0, 600),
+      });
+
+      const { stripped } = stripReasoningBlocks(raw);
+      let recovered = false;
+
+      if (hasImages && IMAGE_REFUSAL_RE.test(stripped)) {
+        if (!usedOcrFallback) {
+          const ocrRaw = await runOcrFallback();
+          if (ocrRaw) {
+            norm = parseOrThrow(ocrRaw);
+            recovered = true;
+          }
+        }
+        if (!recovered) {
+          throw new AppError(
+            'AI_CONFIG',
+            '当前视觉模型回复称无法查看图片；请在「设置 → AI 模型」中为视觉识图配置支持图片的模型（如 Qwen-VL / GLM-4V / 豆包 VL）或开启辅助 OCR',
+          );
+        }
+      }
+
+      if (!recovered && stripped.length >= 12 && !/^<!doctype\s+html\b|^<html\b/i.test(stripped)) {
+        try {
+          const reformatUser = [
+            params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
+            params.totalScoreHint ? `【参考总分提示】${params.totalScoreHint} 分` : '',
+            '【前一步模型已经识别/生成的题干、考点与参考答案文本（尚未整理为合法 JSON）】',
+            stripped.slice(0, 8000),
+            '请严格保留上面文本中的所有公式、步骤、数值、考点与给分标注，直接整理输出为严格合法的纯 JSON 格式：{"questionText":"...","knowledgePoints":["..."],"referenceAnswer":"...","criteria":[...]}。',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          const reformatted = await gateway.chatCompletion(
+            'judge',
+            [
+              { role: 'system', content: sys },
+              { role: 'user', content: reformatUser },
+            ],
+            { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
+          );
+          norm = parseOrThrow(reformatted);
+          recovered = true;
+        } catch (reformatErr) {
+          if ((reformatErr as Error).name === 'AbortError') throw reformatErr;
+          gateway.logDiagnostic?.({
+            event: 'format_error',
+            stage: 'breakdownReferenceAnswer:reformat',
+            hasImages,
+            error: (reformatErr as Error).message,
+            rawPreview: stripped.slice(0, 400),
+          });
+        }
+      }
+
+      if (!recovered && hasImages && !usedOcrFallback) {
+        try {
+          const ocrRaw = await runOcrFallback();
+          if (ocrRaw) {
+            norm = parseOrThrow(ocrRaw);
+            recovered = true;
+          }
+        } catch (ocrErr) {
+          if ((ocrErr as Error).name === 'AbortError') throw ocrErr;
+          gateway.logDiagnostic?.({
+            event: 'format_error',
+            stage: 'breakdownReferenceAnswer:ocrFallback',
+            hasImages,
+            error: (ocrErr as Error).message,
+          });
+        }
+      }
+
+      if (!recovered) throw firstErr;
+    }
+
+    const rows = norm.criteriaRaw;
+    const criteria: DraftCriterion[] = rows.slice(0, 30).map((item, idx) => {
+      const r = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const maxScore = String(r.maxScore ?? r.max_score ?? r.score ?? r.points ?? '2').trim();
+      const stepScore = String(r.stepScore ?? r.step_score ?? r.step ?? '0.5').trim();
+      const unitMax = String(r.unitMax ?? r.unit_max ?? maxScore).trim();
+      const desc =
+        typeof item === 'string'
+          ? item
+          : r.description ?? r.desc ?? r.content ?? r.point ?? r.step ?? r.title;
+      const safeScore = (s: string, fb: string) => {
+        try {
+          return points(parsePoints(s));
+        } catch {
+          return fb;
+        }
+      };
+      const m = safeScore(maxScore, '2');
+      const st = safeScore(stepScore, '0.5');
+      return {
+        unitLabel: String(r.unitLabel ?? r.unit_label ?? r.subQuestion ?? r.question ?? '第 1 小题')
+          .trim()
+          .slice(0, 60),
+        unitMax: safeScore(unitMax, m),
+        description: String(desc || `得分点 ${idx + 1}`)
+          .trim()
+          .slice(0, 500),
+        maxScore: m,
+        stepScore: parsePoints(st) > parsePoints(m) || parsePoints(st) === 0 ? m : st,
+        exclusiveGroup: String(r.exclusiveGroup ?? r.exclusive_group ?? '').trim().slice(0, 60),
+      };
     });
 
-    const { stripped } = stripReasoningBlocks(raw);
-    let recovered = false;
+    const out: BreakdownResult = {
+      questionText: String(norm.questionText || params.prompt || '').trim(),
+      knowledgePoints: norm.knowledgePoints,
+      referenceAnswer: String(norm.referenceAnswer || params.referenceAnswer || '').trim(),
+      criteria,
+    };
 
-    if (hasImages && IMAGE_REFUSAL_RE.test(stripped)) {
-      if (!usedOcrFallback) {
-        const ocrRaw = await runOcrFallback();
-        if (ocrRaw) {
-          norm = parseOrThrow(ocrRaw);
-          recovered = true;
-        }
-      }
-      if (!recovered) {
-        throw new AppError(
-          'AI_CONFIG',
-          '当前视觉模型回复称无法查看图片；请在「设置 → AI 模型」中为视觉识图配置支持图片的模型（如 Qwen-VL / GLM-4V / 豆包 VL）或开启辅助 OCR',
-        );
-      }
+    params.onProgress?.({
+      op: 'breakdown',
+      stage: 'breakdown',
+      status: 'done',
+      model: usedOcrFallback ? judgeModel : primaryModel,
+      elapsedMs: Date.now() - startedAt,
+      detail: `已识别 ${out.knowledgePoints.length} 个考点、拆出 ${out.criteria.length} 条得分点`,
+    });
+
+    return out;
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') {
+      params.onProgress?.({
+        op: 'breakdown',
+        stage: 'breakdown',
+        status: 'error',
+        model: usedOcrFallback ? judgeModel : primaryModel,
+        elapsedMs: Date.now() - startedAt,
+        detail: (err as Error).message || String(err),
+      });
     }
-
-    if (!recovered && stripped.length >= 12 && !/^<!doctype\s+html\b|^<html\b/i.test(stripped)) {
-      try {
-        const reformatUser = [
-          params.prompt.trim() ? `【题干】\n${params.prompt.trim()}` : '',
-          params.totalScoreHint ? `【参考总分提示】${params.totalScoreHint} 分` : '',
-          '【前一步模型已经识别/生成的参考答案文本（尚未整理为合法 JSON）】',
-          stripped.slice(0, 8000),
-          '请严格保留上面文本中的所有公式、步骤、数值与给分标注，直接整理输出为严格合法的纯 JSON 格式：{"referenceAnswer":"...","criteria":[...]}。',
-        ]
-          .filter(Boolean)
-          .join('\n\n');
-        const reformatted = await gateway.chatCompletion(
-          'judge',
-          [
-            { role: 'system', content: sys },
-            { role: 'user', content: reformatUser },
-          ],
-          { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
-        );
-        norm = parseOrThrow(reformatted);
-        recovered = true;
-      } catch (reformatErr) {
-        if ((reformatErr as Error).name === 'AbortError') throw reformatErr;
-        gateway.logDiagnostic?.({
-          event: 'format_error',
-          stage: 'breakdownReferenceAnswer:reformat',
-          hasImages,
-          error: (reformatErr as Error).message,
-          rawPreview: stripped.slice(0, 400),
-        });
-      }
-    }
-
-    if (!recovered && hasImages && !usedOcrFallback) {
-      try {
-        const ocrRaw = await runOcrFallback();
-        if (ocrRaw) {
-          norm = parseOrThrow(ocrRaw);
-          recovered = true;
-        }
-      } catch (ocrErr) {
-        if ((ocrErr as Error).name === 'AbortError') throw ocrErr;
-        gateway.logDiagnostic?.({
-          event: 'format_error',
-          stage: 'breakdownReferenceAnswer:ocrFallback',
-          hasImages,
-          error: (ocrErr as Error).message,
-        });
-      }
-    }
-
-    if (!recovered) throw firstErr;
+    throw err;
   }
-
-  const rows = norm!.criteriaRaw;
-  const criteria: DraftCriterion[] = rows.slice(0, 30).map((item, idx) => {
-    const r = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
-    const maxScore = String(r.maxScore ?? r.max_score ?? r.score ?? r.points ?? '2').trim();
-    const stepScore = String(r.stepScore ?? r.step_score ?? r.step ?? '0.5').trim();
-    const unitMax = String(r.unitMax ?? r.unit_max ?? maxScore).trim();
-    const desc =
-      typeof item === 'string'
-        ? item
-        : r.description ?? r.desc ?? r.content ?? r.point ?? r.step ?? r.title;
-    // Validate numeric strings safely; fall back to clean defaults
-    const safeScore = (s: string, fb: string) => {
-      try {
-        return points(parsePoints(s));
-      } catch {
-        return fb;
-      }
-    };
-    const m = safeScore(maxScore, '2');
-    const st = safeScore(stepScore, '0.5');
-    return {
-      unitLabel: String(r.unitLabel ?? r.unit_label ?? r.subQuestion ?? r.question ?? '第 1 小题')
-        .trim()
-        .slice(0, 60),
-      unitMax: safeScore(unitMax, m),
-      description: String(desc || `得分点 ${idx + 1}`)
-        .trim()
-        .slice(0, 500),
-      maxScore: m,
-      stepScore: parsePoints(st) > parsePoints(m) || parsePoints(st) === 0 ? m : st,
-      exclusiveGroup: String(r.exclusiveGroup ?? r.exclusive_group ?? '').trim().slice(0, 60),
-    };
-  });
-
-  return {
-    referenceAnswer: String(norm!.referenceAnswer || params.referenceAnswer || '').trim(),
-    criteria,
-  };
 }
 
 /** Stage 1: Blind VLM Restoration (ZERO reference answer!) + parallel independent OCR cross-check. */
@@ -1086,6 +1225,7 @@ export async function runBlindScanStage(
     imageGate: ImageGateResult;
     typedText?: string;
     subjectHint?: string;
+    onProgress?: (ev: AiProgressEvent) => void;
   },
   signal?: AbortSignal,
 ): Promise<Stage1ScanResult> {
@@ -1131,60 +1271,150 @@ export async function runBlindScanStage(
     ...params.imageDataUrls.map((url) => ({ type: 'image_url', image_url: { url } })),
   ];
 
-  // Run Blind VLM and Independent OCR in parallel
-  const [vlmRaw, ocrTexts] = await Promise.all([
-    gateway.chatCompletion(
-      'vision',
-      [
-        { role: 'system', content: blindSystem },
-        { role: 'user', content: userParts },
-      ],
-      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
-    ),
-    Promise.all(
+  const vlmModel = gateway.getRoleModelName?.('vision') || '主视觉模型';
+  const ocrModel = gateway.getRoleModelName?.('ocr') || '';
+  const vlmStart = Date.now();
+  const ocrStart = Date.now();
+  let ocrErrorMsg = '';
+
+  params.onProgress?.({
+    op: 'blind-scan',
+    stage: 'vlm',
+    status: 'running',
+    model: vlmModel,
+    detail: '主视觉模型正在逐字复原手写内容…',
+  });
+
+  const vlmPromise = (async () => {
+    let raw = '';
+    try {
+      raw = await gateway.chatCompletion(
+        'vision',
+        [
+          { role: 'system', content: blindSystem },
+          { role: 'user', content: userParts },
+        ],
+        { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
+      );
+      const parsed = extractJsonObject<{
+        restoredText?: unknown;
+        formulas?: unknown[];
+        legibility?: unknown;
+        legibilityNote?: unknown;
+      }>(raw);
+      params.onProgress?.({
+        op: 'blind-scan',
+        stage: 'vlm',
+        status: 'done',
+        model: vlmModel,
+        elapsedMs: Date.now() - vlmStart,
+        detail: '手写内容复原完成',
+      });
+      return parsed;
+    } catch (err) {
+      if ((err as Error).name === 'AbortError') throw err;
+      const msg = (err as Error).message || String(err);
+      gateway.logDiagnostic?.({
+        event: 'format_error',
+        stage: 'runBlindScanStage',
+        hasImages: true,
+        error: msg,
+        rawPreview: raw.slice(0, 600),
+      });
+      params.onProgress?.({
+        op: 'blind-scan',
+        stage: 'vlm',
+        status: 'error',
+        model: vlmModel,
+        elapsedMs: Date.now() - vlmStart,
+        detail: msg,
+      });
+      throw new AppError(
+        err instanceof AppError ? err.code : 'AI_FORMAT',
+        msg.startsWith('【主视觉') ? msg : `【主视觉盲识图失败】${msg}`,
+      );
+    }
+  })();
+
+  const ocrPromise = (async (): Promise<string | null> => {
+    if (ocrModel === 'off') {
+      params.onProgress?.({
+        op: 'blind-scan',
+        stage: 'ocr',
+        status: 'skipped',
+        model: '未开启',
+        elapsedMs: 0,
+        detail: '未启用辅助 OCR（置信度封顶 82%）',
+      });
+      return null;
+    }
+    params.onProgress?.({
+      op: 'blind-scan',
+      stage: 'ocr',
+      status: 'running',
+      model: ocrModel || '辅助 OCR',
+      detail: '辅助 OCR 正在独立抄录交叉检验…',
+    });
+    const results = await Promise.all(
       params.imageDataUrls.map(async (url) => {
         try {
           return await gateway.runOcr(url, signal);
         } catch (err) {
           if ((err as Error).name === 'AbortError') throw err;
-          return `【OCR调用失败: ${(err as Error).message}】`;
+          ocrErrorMsg = (err as Error).message || String(err);
+          return undefined;
         }
       }),
-    ),
-  ]);
-
-  let parsed: {
-    restoredText?: unknown;
-    formulas?: unknown[];
-    legibility?: unknown;
-    legibilityNote?: unknown;
-  };
-  try {
-    parsed = extractJsonObject<{
-      restoredText?: unknown;
-      formulas?: unknown[];
-      legibility?: unknown;
-      legibilityNote?: unknown;
-    }>(vlmRaw);
-  } catch (err) {
-    gateway.logDiagnostic?.({
-      event: 'format_error',
-      stage: 'runBlindScanStage',
-      hasImages: true,
-      error: (err as Error).message,
-      rawPreview: vlmRaw.slice(0, 600),
+    );
+    const elapsedMs = Date.now() - ocrStart;
+    if (ocrErrorMsg) {
+      params.onProgress?.({
+        op: 'blind-scan',
+        stage: 'ocr',
+        status: 'error',
+        model: ocrModel || '辅助 OCR',
+        elapsedMs,
+        detail: ocrErrorMsg,
+      });
+      return null;
+    }
+    const hasAnyOcr = results.some((t) => typeof t === 'string');
+    if (!hasAnyOcr) {
+      params.onProgress?.({
+        op: 'blind-scan',
+        stage: 'ocr',
+        status: 'skipped',
+        model: ocrModel || '未开启',
+        elapsedMs,
+        detail: '未启用辅助 OCR（置信度封顶 82%）',
+      });
+      return null;
+    }
+    const combined = results.filter((t): t is string => typeof t === 'string').join('\n').trim();
+    params.onProgress?.({
+      op: 'blind-scan',
+      stage: 'ocr',
+      status: 'done',
+      model: ocrModel || '辅助 OCR',
+      elapsedMs,
+      detail: combined ? `交叉抄录完成（${combined.length} 字）` : 'OCR 返回为空',
     });
-    throw err;
-  }
+    return combined;
+  })();
+
+  const [parsed, combinedOcr] = await Promise.all([vlmPromise, ocrPromise]);
+
   const restoredText = String(parsed.restoredText ?? '').trim();
   const formulas = Array.isArray(parsed.formulas) ? parsed.formulas.map((x) => String(x).trim()).filter(Boolean) : [];
   const rawLeg = String(parsed.legibility || 'clear') as Legibility;
   const legibility: Legibility = LEGIBILITY_SET.has(rawLeg) ? rawLeg : 'messy';
   const legibilityNote = String(parsed.legibilityNote || LEGIBILITY_LABELS[legibility]).trim();
 
-  const ocrEnabled = ocrTexts.some((t) => t !== null);
-  const combinedOcr = ocrEnabled ? ocrTexts.filter((t): t is string => t !== null).join('\n').trim() : null;
   const ocr = compareVlmWithOcr(restoredText, combinedOcr);
+  if (ocrErrorMsg) {
+    ocr.ocrError = ocrErrorMsg;
+    ocr.summary = `双模型交叉检验异常（辅助 OCR 失败：${ocrErrorMsg}），已降级为单路主视觉识别（置信度封顶 82%）`;
+  }
 
   return {
     restoredText,
@@ -1205,6 +1435,7 @@ export async function runScoringStage(
     rubric: Rubric;
     itemPrompt: string;
     threshold: number;
+    onProgress?: (ev: AiProgressEvent) => void;
   },
   signal?: AbortSignal,
 ): Promise<GradingResult> {
@@ -1273,27 +1504,50 @@ export async function runScoringStage(
     2,
   );
 
-  const raw = await gateway.chatCompletion(
-    'judge',
-    [
-      { role: 'system', content: judgeSystem },
-      { role: 'user', content: judgeUser },
-    ],
-    { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
-  );
+  const judgeModel = gateway.getRoleModelName?.('judge') || '推理判分模型';
+  const scoreStart = Date.now();
+  params.onProgress?.({
+    op: 'scoring',
+    stage: 'scoring',
+    status: 'running',
+    model: judgeModel,
+    detail: '正在逐条核对得分点并核算分值…',
+  });
 
   let parsed: { adoptions?: unknown[]; overallComment?: unknown };
+  let raw = '';
   try {
+    raw = await gateway.chatCompletion(
+      'judge',
+      [
+        { role: 'system', content: judgeSystem },
+        { role: 'user', content: judgeUser },
+      ],
+      { signal, maxTokens: DEFAULT_AI_MAX_TOKENS, temperature: 0, reasoningEffort: 'low' },
+    );
     parsed = extractJsonObject<{ adoptions?: unknown[]; overallComment?: unknown }>(raw);
   } catch (err) {
+    if ((err as Error).name === 'AbortError') throw err;
+    const msg = (err as Error).message || String(err);
     gateway.logDiagnostic?.({
       event: 'format_error',
       stage: 'runScoringStage',
       hasImages: false,
-      error: (err as Error).message,
+      error: msg,
       rawPreview: raw.slice(0, 600),
     });
-    throw err;
+    params.onProgress?.({
+      op: 'scoring',
+      stage: 'scoring',
+      status: 'error',
+      model: judgeModel,
+      elapsedMs: Date.now() - scoreStart,
+      detail: msg,
+    });
+    throw new AppError(
+      err instanceof AppError ? err.code : 'AI_FORMAT',
+      msg.startsWith('【逐点判分') ? msg : `【逐点判分失败】${msg}`,
+    );
   }
   const rawList = Array.isArray(parsed.adoptions) ? parsed.adoptions : [];
   const byId = new Map<string, Record<string, unknown>>();
@@ -1374,6 +1628,15 @@ export async function runScoringStage(
     rubric,
     ruleError,
     threshold,
+  });
+
+  params.onProgress?.({
+    op: 'scoring',
+    stage: 'scoring',
+    status: 'done',
+    model: judgeModel,
+    elapsedMs: Date.now() - scoreStart,
+    detail: `建议总分 ${points(totalUnits)} 分（置信度 ${confidence.total}%）`,
   });
 
   return {
